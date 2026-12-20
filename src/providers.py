@@ -1,12 +1,24 @@
 """Text clients for the OpenAI and Claude APIs."""
 
 import json
+from dataclasses import dataclass
 from http.client import HTTPException
+from typing import Optional
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 Message = dict[str, str]
-MAX_OUTPUT_TOKENS = 100
+MAX_OUTPUT_TOKENS = 500
+
+
+@dataclass(frozen=True)
+class ModelReply:
+    """Hold the text and token counts for one model response."""
+
+    text: str
+    input_tokens: Optional[int]
+    output_tokens: Optional[int]
+    total_tokens: Optional[int]
 
 
 class OpenAIClient:
@@ -18,8 +30,8 @@ class OpenAIClient:
         """Keep the OpenAI key for authenticating requests."""
         self.api_key = api_key
 
-    def answer(self, messages: list[Message]) -> str:
-        """Send the conversation to OpenAI and return the answer or refusal text."""
+    def answer(self, messages: list[Message]) -> ModelReply:
+        """Send the conversation to OpenAI and return its text and token usage."""
         response = post_json(
             "https://api.openai.com/v1/responses",
             {"Authorization": f"Bearer {self.api_key}"},
@@ -40,7 +52,13 @@ class OpenAIClient:
                     parts.append(block["text"])
                 elif block["type"] == "refusal":
                     parts.append(block["refusal"])
-        return answer_text(parts)
+        usage = response.get("usage") or {}
+        return ModelReply(
+            text="\n".join(parts).strip(),
+            input_tokens=usage.get("input_tokens"),
+            output_tokens=usage.get("output_tokens"),
+            total_tokens=usage.get("total_tokens"),
+        )
 
 
 class ClaudeClient:
@@ -52,8 +70,8 @@ class ClaudeClient:
         """Keep the Claude key for authenticating requests."""
         self.api_key = api_key
 
-    def answer(self, messages: list[Message]) -> str:
-        """Send the conversation to Claude and return the text from its reply."""
+    def answer(self, messages: list[Message]) -> ModelReply:
+        """Send the conversation to Claude and return its text and token usage."""
         response = post_json(
             "https://api.anthropic.com/v1/messages",
             {
@@ -70,7 +88,24 @@ class ClaudeClient:
         for item in response.get("content", []):
             if item["type"] == "text":
                 parts.append(item["text"])
-        return answer_text(parts)
+
+        usage = response.get("usage") or {}
+        input_tokens = usage.get("input_tokens")
+        if input_tokens is not None:
+            # Claude reports cached input separately from uncached input.
+            input_tokens += usage.get("cache_creation_input_tokens") or 0
+            input_tokens += usage.get("cache_read_input_tokens") or 0
+        output_tokens = usage.get("output_tokens")
+        total_tokens = None
+        if input_tokens is not None and output_tokens is not None:
+            total_tokens = input_tokens + output_tokens
+
+        return ModelReply(
+            text="\n".join(parts).strip(),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+        )
 
 
 def post_json(url: str, headers: dict[str, str], payload: dict) -> dict:
@@ -112,11 +147,3 @@ def post_json(url: str, headers: dict[str, str], payload: dict) -> dict:
     if not isinstance(result, dict):
         raise RuntimeError("The model API returned an unexpected response.")
     return result
-
-
-def answer_text(parts: list[str]) -> str:
-    """Join text blocks with newlines and raise RuntimeError for a blank answer."""
-    answer = "\n".join(parts).strip()
-    if not answer:
-        raise RuntimeError("The model returned no text answer.")
-    return answer

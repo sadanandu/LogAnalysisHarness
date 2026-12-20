@@ -6,16 +6,17 @@ from collections.abc import Callable
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Optional
 
-from providers import ClaudeClient, Message, OpenAIClient
+from providers import ClaudeClient, Message, ModelReply, OpenAIClient
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CLIENTS = {"openai": OpenAIClient, "claude": ClaudeClient}
 ROUNDS = 2
 
 
-def run_qna(answer: Callable[[list[Message]], str]) -> None:
-    """Read and print two rounds of questions and answers.
+def run_qna(answer: Callable[[list[Message]], ModelReply]) -> None:
+    """Run two rounds of Q&A and print token usage for each reply.
 
     Pass the conversation so far to the supplied answer function each round
     so the model can respond to follow-up questions.
@@ -28,8 +29,21 @@ def run_qna(answer: Callable[[list[Message]], str]) -> None:
 
         messages.append({"role": "user", "content": question})
         reply = answer(messages)
-        print(f"Answer: {reply}\n")
-        messages.append({"role": "assistant", "content": reply})
+        if reply.text:
+            print(f"Answer: {reply.text}")
+        print(
+            f"Input tokens: {format_token_count(reply.input_tokens)} | "
+            f"Output tokens: {format_token_count(reply.output_tokens)} | "
+            f"Total tokens: {format_token_count(reply.total_tokens)}\n"
+        )
+        if not reply.text:
+            raise RuntimeError("The model returned no text answer.")
+        messages.append({"role": "assistant", "content": reply.text})
+
+
+def format_token_count(count: Optional[int]) -> str:
+    """Show a reported token count or mark it unavailable when omitted."""
+    return "unavailable" if count is None else str(count)
 
 
 def get_api_key(key_file: Path) -> str:

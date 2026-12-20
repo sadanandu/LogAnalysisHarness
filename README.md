@@ -9,6 +9,7 @@ From the repository root, run `python3 src/agent.py` with Python 3.9 or later.
 Choose `openai` or `claude`, enter the provider API key, then ask two questions.
 The second question can refer to the first answer. The demo sends the
 conversation to the selected model API and uses no tools or log files.
+Each reply shows the input, output, and total tokens for that request.
 
 The key is hidden as you type and saved locally in `openai/.api_key` or
 `claude/.api_key`. Press Enter at the key prompt to reuse a saved key.
