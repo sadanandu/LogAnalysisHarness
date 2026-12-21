@@ -1,28 +1,45 @@
 """Run an interactive Q&A session with the selected model."""
 
+import argparse
+import json
 import sys
 import warnings
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import asdict, dataclass, field
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import NoReturn, Optional
+from typing import NoReturn, Optional, TextIO
 
 from providers import APIKeyRejectedError, AnswerStream, ClaudeClient, Message, OpenAIClient, TokenUsage
+from session_store import Exchange, append_turn, harness_home, open_session_file
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CLIENTS = {"openai": OpenAIClient, "claude": ClaudeClient}
 
 
-def run_qna(stream_answer: Callable[[list[Message]], AnswerStream]) -> NoReturn:
+@dataclass(frozen=True)
+class ModelSettings:
+    provider: str
+    model: str
+    api_key: str = field(repr=False)
+
+
+def run_qna(
+    stream_answer: Callable[[list[Message]], AnswerStream],
+    session_file: TextIO,
+    exchanges: list[Exchange],
+) -> NoReturn:
     """Prompt for questions until interrupted or the API rejects the key.
 
     Start with the system prompt and keep completed exchanges for follow-ups.
     """
     system_prompt = Path(__file__).resolve().with_name("SYSTEM_PROMPT").read_text(encoding="utf-8")
     messages: list[Message] = [{"role": "system", "content": system_prompt}]
-    round_number = 1
+    for question, response in exchanges:
+        messages.extend([{"role": "user", "content": question}, {"role": "assistant", "content": response}])
+    round_number = len(exchanges) + 1
     while True:
         question = input(f"Question {round_number}: ").strip()
         if not question:
@@ -30,6 +47,8 @@ def run_qna(stream_answer: Callable[[list[Message]], AnswerStream]) -> NoReturn:
 
         user_message = {"role": "user", "content": question}
         answer_parts: list[str] = []
+        answer_text = None
+        status = "failed"
         try:
             try:
                 with closing(stream_answer(messages + [user_message])) as stream:
@@ -45,6 +64,12 @@ def run_qna(stream_answer: Callable[[list[Message]], AnswerStream]) -> NoReturn:
             finally:
                 if answer_parts:
                     print(flush=True)
+            answer_text = "".join(answer_parts).strip() or None
+            if answer_text is not None:
+                status = "completed"
+        except KeyboardInterrupt:
+            status = "interrupted"
+            raise
         except APIKeyRejectedError:
             raise
         except RuntimeError as error:
@@ -53,13 +78,14 @@ def run_qna(stream_answer: Callable[[list[Message]], AnswerStream]) -> NoReturn:
         except Exception as error:
             print(f"Error: Could not get a model reply ({type(error).__name__}).", file=sys.stderr)
             continue
+        finally:
+            append_turn(session_file, question, answer_text, status)
         print(
             f"Input tokens: {format_token_count(usage.input_tokens)} | "
             f"Output tokens: {format_token_count(usage.output_tokens)} | "
             f"Total tokens: {format_token_count(usage.total_tokens)}\n"
         )
-        answer_text = "".join(answer_parts).strip()
-        if not answer_text:
+        if answer_text is None:
             print("Error: The model returned no text answer.", file=sys.stderr)
             continue
         messages.extend([user_message, {"role": "assistant", "content": answer_text}])
@@ -71,59 +97,87 @@ def format_token_count(count: Optional[int]) -> str:
     return "unavailable" if count is None else str(count)
 
 
-def get_api_key(key_file: Path) -> str:
-    """Prompt for a key without echoing it in the terminal.
-
-    Save a newly entered key to the provider's key file, or load the saved
-    key when the user presses Enter at the prompt.
-    """
-    saved_key_exists = key_file.is_file()
-    prompt = "API key (Enter to reuse saved key): " if saved_key_exists else "API key: "
+def get_api_key(legacy_key_file: Path) -> str:
+    """Read a key without echoing it, with optional reuse of a legacy project key."""
+    has_legacy_key = legacy_key_file.is_file()
+    prompt = "API key (Enter to import the old project key): " if has_legacy_key else "API key: "
     with warnings.catch_warnings():
         warnings.simplefilter("error", GetPassWarning)
         api_key = getpass(prompt).strip()
 
-    if api_key:
-        save_api_key(key_file, api_key)
-        return api_key
-    if saved_key_exists:
-        api_key = key_file.read_text(encoding="utf-8").strip()
-        if api_key:
-            return api_key
-    raise RuntimeError("Enter an API key to continue.")
+    if not api_key and has_legacy_key:
+        api_key = legacy_key_file.read_text(encoding="utf-8").strip()
+    if not api_key:
+        raise RuntimeError("Enter an API key to continue.")
+    return api_key
 
 
-def save_api_key(key_file: Path, api_key: str) -> None:
-    """Create the provider folder if needed and replace its key file atomically.
+def load_model_settings(config_file: Path) -> Optional[ModelSettings]:
+    """Load saved provider credentials, or return None before first setup."""
+    try:
+        data = json.loads(config_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        data = None
 
-    Write the new key to a temporary file with owner-only read and write
-    permissions before moving it into place.
-    """
-    key_file.parent.mkdir(mode=0o700, exist_ok=True)
-    # Replace the saved key only after the new file is complete.
-    with TemporaryDirectory(dir=key_file.parent, prefix=".api_key-") as temp_dir:
-        temp_key_file = Path(temp_dir) / ".api_key"
-        temp_key_file.touch(mode=0o600)
-        temp_key_file.write_text(api_key + "\n", encoding="utf-8")
-        temp_key_file.replace(key_file)
+    if isinstance(data, dict):
+        provider, model, api_key = data.get("provider"), data.get("model"), data.get("api_key")
+        if (
+            isinstance(provider, str) and provider in CLIENTS
+            and isinstance(model, str) and model.strip()
+            and isinstance(api_key, str) and api_key.strip()
+        ):
+            return ModelSettings(provider, model.strip(), api_key.strip())
+    raise RuntimeError(f"Invalid model settings in {config_file}. Run with --configure to replace them.")
 
 
-def main() -> int:
-    """Select a provider, load its key, and run the Q&A session.
+def configure_model(config_file: Path) -> ModelSettings:
+    """Prompt for a provider and key, then save the selected model and credentials."""
+    while True:
+        provider = input("Provider (openai or claude): ").strip().lower()
+        if provider in CLIENTS:
+            break
+        print("Choose openai or claude.")
+
+    api_key = get_api_key(PROJECT_ROOT / provider / ".api_key")
+    settings = ModelSettings(provider, CLIENTS[provider].model, api_key)
+    config_file.parent.mkdir(mode=0o700, exist_ok=True)
+    with TemporaryDirectory(dir=config_file.parent, prefix=".config-") as temp_dir:
+        temp_file = Path(temp_dir) / "config.json"
+        temp_file.touch(mode=0o600)
+        temp_file.write_text(json.dumps(asdict(settings)) + "\n", encoding="utf-8")
+        temp_file.replace(config_file)
+    return settings
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    """Load the model settings and run a new or resumed Q&A session.
 
     Return 1 when input ends, the session is interrupted, or a fatal error occurs.
     """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--resume", type=Path, metavar="SESSION_FILE",
+                        help="resume an older transcript for the current working directory")
+    parser.add_argument("--configure", action="store_true",
+                        help="choose a new provider and API key before starting the session")
+    args = parser.parse_args(argv)
     try:
-        while True:
-            provider = input("Provider (openai or claude): ").strip().lower()
-            if provider in CLIENTS:
-                break
-            print("Choose openai or claude.")
+        config_file = harness_home() / "config.json"
+        settings = None if args.configure else load_model_settings(config_file)
+        if settings is None:
+            settings = configure_model(config_file)
 
-        api_key = get_api_key(PROJECT_ROOT / provider / ".api_key")
-        client = CLIENTS[provider](api_key)
-        print(f"Model: {client.model}")
-        run_qna(client.stream_answer)
+        with open_session_file(args.resume) as (session_file, exchanges):
+            print(f"Session file: {session_file.name}")
+            print(f"Restored {len(exchanges)} completed exchange(s).")
+            client = CLIENTS[settings.provider](settings.api_key)
+            client.model = settings.model
+            print(f"Model: {client.model}")
+            run_qna(client.stream_answer, session_file, exchanges)
+    except APIKeyRejectedError as error:
+        print(f"Error: {error} Run with --configure to update the saved key.", file=sys.stderr)
+        return 1
     except GetPassWarning:
         print("Run this command in a terminal to enter your key securely.", file=sys.stderr)
         return 1

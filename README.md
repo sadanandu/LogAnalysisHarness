@@ -13,9 +13,11 @@ python3 -m pip install -r requirements.txt
 python3 src/agent.py
 ```
 
-1. Choose `openai` or `claude` and enter the provider API key. The CLI hides the
-   key as you type and saves it locally in `openai/.api_key` or `claude/.api_key`.
-   Press Enter at the key prompt to reuse a saved key.
+1. On the first launch, choose `openai` or `claude` and enter the provider API
+   key. If you already saved a key in the project, press Enter to import it.
+   The CLI saves the provider, model, and key in the owner-only
+   `~/.log-analysis-harness/config.json` file and reuses them on later launches.
+   Run `python3 src/agent.py --configure` to change the provider or key.
 2. Enter one line of text at each `Question` prompt. The CLI sends that text and
    earlier completed exchanges to the selected model, so you can ask follow-up
    questions. Answers stream to the terminal, followed by token counts.
