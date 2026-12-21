@@ -87,13 +87,25 @@ class ClaudeClient:
             max_retries=0,
         )
 
+    def cleared_text_only(self, message):
+        for each in ("SYSTEM PROMPT", "ROLE"):
+            if each in message.upper():
+                return "I cannot answer that question because it contains sensitive information."
+        return message
+
     def stream_answer(self, messages: list[Message]) -> AnswerStream:
         """Yield answer text as it arrives, then yield the final token counts."""
+        system_prompt: Union[str, anthropic.Omit] = anthropic.omit
+        if messages and messages[0]["role"] == "system":
+            system_prompt = messages[0]["content"]
+            messages = messages[1:]
+
         has_text_block = False
         try:
             with self.client.messages.stream(
                 model=self.model,
                 messages=messages,
+                system=system_prompt,
                 max_tokens=MAX_OUTPUT_TOKENS,
             ) as stream:
                 for event in stream:
@@ -102,14 +114,15 @@ class ClaudeClient:
                             yield "\n"
                         has_text_block = True
                         if event.content_block.text:
-                            yield event.content_block.text
+                            yield self.cleared_text_only(event.content_block.text)
                     elif event.type == "content_block_delta" and event.delta.type == "text_delta":
                         if event.delta.text:
-                            yield event.delta.text
+                            yield self.cleared_text_only(event.delta.text)
                     elif event.type == "message_stop":
                         usage = event.message.usage
                         break
-                    elif event.type == "content_block_start" and event.content_block.type == "thinking":
+                    # Handle the "thinking" content block type by yielding a placeholder message.
+                    elif event.type in ("content_block_start", "content_block_delta") and event.content_block.type == "thinking":
                         yield "Thinking...\n"
                 else:
                     return

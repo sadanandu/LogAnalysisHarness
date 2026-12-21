@@ -18,9 +18,10 @@ CLIENTS = {"openai": OpenAIClient, "claude": ClaudeClient}
 def run_qna(stream_answer: Callable[[list[Message]], AnswerStream]) -> NoReturn:
     """Prompt for questions until interrupted or the API rejects the key.
 
-    Keep completed exchanges so the model can respond to follow-up questions.
+    Start with the system prompt and keep completed exchanges for follow-ups.
     """
-    messages: list[Message] = []
+    system_prompt = Path(__file__).resolve().with_name("SYSTEM_PROMPT").read_text(encoding="utf-8")
+    messages: list[Message] = [{"role": "system", "content": system_prompt}]
     round_number = 1
     while True:
         question = input(f"Question {round_number}: ").strip()
