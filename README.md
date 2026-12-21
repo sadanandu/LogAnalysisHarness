@@ -5,11 +5,21 @@ A simple harness allowing users to analyze logs using LLM
 
 ### Run the Q&A demo
 
-From the repository root, run `python3 src/agent.py` with Python 3.9 or later.
-Choose `openai` or `claude`, enter the provider API key, then ask two questions.
-The second question can refer to the first answer. The demo sends the
+From the repository root, use Python 3.9 or later to install the SDKs and run the demo.
+
+```sh
+python3 -m pip install -r requirements.txt
+python3 src/agent.py
+```
+
+Choose `openai` or `claude`, enter the provider API key, then ask questions.
+Follow-up questions can refer to earlier answers. The demo sends the
 conversation to the selected model API and uses no tools or log files.
-Each reply shows the input, output, and total tokens for that request.
+Reply text appears as it arrives. The input, output, and total token counts
+appear when the reply finishes.
+Press Ctrl+C to end the session. The session also ends if input closes or
+the provider rejects the API key (HTTP 401). Other request errors return
+you to the question prompt.
 
 The key is hidden as you type and saved locally in `openai/.api_key` or
 `claude/.api_key`. Press Enter at the key prompt to reuse a saved key.

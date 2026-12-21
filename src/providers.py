@@ -1,24 +1,30 @@
 """Text clients for the OpenAI and Claude APIs."""
 
-import json
+from collections.abc import Generator
 from dataclasses import dataclass
-from http.client import HTTPException
-from typing import Optional
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from typing import Optional, Union
+
+import anthropic
+import openai
 
 Message = dict[str, str]
 MAX_OUTPUT_TOKENS = 500
 
 
-@dataclass(frozen=True)
-class ModelReply:
-    """Hold the text and token counts for one model response."""
+class APIKeyRejectedError(RuntimeError):
+    """The model API refused the request because the API key was rejected."""
 
-    text: str
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """Hold the token counts reported when a model stream ends."""
+
     input_tokens: Optional[int]
     output_tokens: Optional[int]
     total_tokens: Optional[int]
+
+
+AnswerStream = Generator[Union[str, TokenUsage], None, None]
 
 
 class OpenAIClient:
@@ -27,37 +33,45 @@ class OpenAIClient:
     model = "gpt-5.4-mini"
 
     def __init__(self, api_key: str):
-        """Keep the OpenAI key for authenticating requests."""
-        self.api_key = api_key
-
-    def answer(self, messages: list[Message]) -> ModelReply:
-        """Send the conversation to OpenAI and return its text and token usage."""
-        response = post_json(
-            "https://api.openai.com/v1/responses",
-            {"Authorization": f"Bearer {self.api_key}"},
-            {
-                "model": self.model,
-                "input": messages,
-                "max_output_tokens": MAX_OUTPUT_TOKENS,
-                "store": False,
-            },
+        self.client = openai.OpenAI(
+            api_key=api_key,
+            timeout=60.0,
+            max_retries=0,
         )
 
-        parts = []
-        for item in response.get("output", []):
-            if item["type"] != "message":
-                continue
-            for block in item["content"]:
-                if block["type"] == "output_text":
-                    parts.append(block["text"])
-                elif block["type"] == "refusal":
-                    parts.append(block["refusal"])
-        usage = response.get("usage") or {}
-        return ModelReply(
-            text="\n".join(parts).strip(),
-            input_tokens=usage.get("input_tokens"),
-            output_tokens=usage.get("output_tokens"),
-            total_tokens=usage.get("total_tokens"),
+    def stream_answer(self, messages: list[Message]) -> AnswerStream:
+        """Yield answer text as it arrives, then yield the final token counts."""
+        previous_block = None
+        try:
+            with self.client.responses.create(
+                model=self.model,
+                input=messages,
+                max_output_tokens=MAX_OUTPUT_TOKENS,
+                store=False,
+                stream=True,
+            ) as stream:
+                for event in stream:
+                    if event.type in ("response.output_text.delta", "response.refusal.delta"):
+                        if event.delta:
+                            block = (event.output_index, event.content_index)
+                            if previous_block is not None and block != previous_block:
+                                yield "\n"
+                            yield event.delta
+                            previous_block = block
+                    elif event.type in ("response.completed", "response.incomplete"):
+                        usage = event.response.usage
+                        break
+                    elif event.type in ("response.failed", "error"):
+                        raise RuntimeError("OpenAI reported a response failure.")
+                else:
+                    return
+        except openai.AuthenticationError:
+            raise APIKeyRejectedError("The model API rejected the API key (HTTP 401).") from None
+
+        yield TokenUsage(
+            input_tokens=usage.input_tokens if usage else None,
+            output_tokens=usage.output_tokens if usage else None,
+            total_tokens=usage.total_tokens if usage else None,
         )
 
 
@@ -67,83 +81,53 @@ class ClaudeClient:
     model = "claude-haiku-5-5"
 
     def __init__(self, api_key: str):
-        """Keep the Claude key for authenticating requests."""
-        self.api_key = api_key
-
-    def answer(self, messages: list[Message]) -> ModelReply:
-        """Send the conversation to Claude and return its text and token usage."""
-        response = post_json(
-            "https://api.anthropic.com/v1/messages",
-            {
-                "Authorization": f"Bearer {self.api_key}",
-                "anthropic-version": "2026-10-21",
-            },
-            {
-                "model": self.model,
-                "messages": messages,
-                "max_tokens": MAX_OUTPUT_TOKENS,
-            },
+        self.client = anthropic.Anthropic(
+            auth_token=api_key,
+            timeout=60.0,
+            max_retries=0,
         )
-        parts = []
-        for item in response.get("content", []):
-            if item["type"] == "text":
-                parts.append(item["text"])
 
-        usage = response.get("usage") or {}
-        input_tokens = usage.get("input_tokens")
+    def stream_answer(self, messages: list[Message]) -> AnswerStream:
+        """Yield answer text as it arrives, then yield the final token counts."""
+        has_text_block = False
+        try:
+            with self.client.messages.stream(
+                model=self.model,
+                messages=messages,
+                max_tokens=MAX_OUTPUT_TOKENS,
+            ) as stream:
+                for event in stream:
+                    if event.type == "content_block_start" and event.content_block.type == "text":
+                        if has_text_block:
+                            yield "\n"
+                        has_text_block = True
+                        if event.content_block.text:
+                            yield event.content_block.text
+                    elif event.type == "content_block_delta" and event.delta.type == "text_delta":
+                        if event.delta.text:
+                            yield event.delta.text
+                    elif event.type == "message_stop":
+                        usage = event.message.usage
+                        break
+                    elif event.type == "content_block_start" and event.content_block.type == "thinking":
+                        yield "Thinking...\n"
+                else:
+                    return
+        except anthropic.AuthenticationError:
+            raise APIKeyRejectedError("The model API rejected the API key (HTTP 401).") from None
+
+        input_tokens = usage.input_tokens if usage else None
         if input_tokens is not None:
             # Claude reports cached input separately from uncached input.
-            input_tokens += usage.get("cache_creation_input_tokens") or 0
-            input_tokens += usage.get("cache_read_input_tokens") or 0
-        output_tokens = usage.get("output_tokens")
+            input_tokens += usage.cache_creation_input_tokens or 0
+            input_tokens += usage.cache_read_input_tokens or 0
+        output_tokens = usage.output_tokens if usage else None
         total_tokens = None
         if input_tokens is not None and output_tokens is not None:
             total_tokens = input_tokens + output_tokens
 
-        return ModelReply(
-            text="\n".join(parts).strip(),
+        yield TokenUsage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=total_tokens,
         )
-
-
-def post_json(url: str, headers: dict[str, str], payload: dict) -> dict:
-    """Send a JSON POST request and return the decoded response dictionary.
-
-    Raise RuntimeError for HTTP or connection errors or an invalid response.
-    For HTTP 429, report the wait time if the provider sends it in seconds.
-    """
-    request = Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    # Keep credentials on the original request if the server redirects it.
-    for name, value in headers.items():
-        request.add_unredirected_header(name, value)
-
-    try:
-        with urlopen(request, timeout=60) as response:
-            result = json.load(response)
-    except HTTPError as error:
-        if error.code == 401:
-            raise RuntimeError("The model API rejected the API key (HTTP 401).") from None
-        if error.code == 429:
-            retry_after = error.headers.get("Retry-After", "").strip() if error.headers else ""
-            message = "Model API rate or quota limit reached (HTTP 429)."
-            if retry_after.isascii() and retry_after.isdecimal():
-                message += f" Wait at least {retry_after} seconds before trying again."
-            else:
-                message += " Try again later or check your API quota and billing."
-            raise RuntimeError(message) from None
-        raise RuntimeError(f"Model API request failed (HTTP {error.code}).") from None
-    except (OSError, HTTPException):
-        raise RuntimeError("Could not complete the model API request.") from None
-    except ValueError:
-        raise RuntimeError("The model API request or response was invalid.") from None
-
-    if not isinstance(result, dict):
-        raise RuntimeError("The model API returned an unexpected response.")
-    return result
