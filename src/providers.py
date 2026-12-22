@@ -11,7 +11,8 @@ import openai
 from tools import ReadResult, read
 
 Message = dict[str, str]
-MAX_OUTPUT_TOKENS = 3000
+# this includes output + thinking tokens so for 30kb files this needs to be higher 
+MAX_TOKENS = 8192
 MAX_READ_CALLS = 10
 
 READ_TOOL = {
@@ -123,7 +124,7 @@ class OpenAIClient:
                 with self.client.responses.create(
                     model=self.model,
                     input=request_items,
-                    max_output_tokens=MAX_OUTPUT_TOKENS,
+                    max_output_tokens=MAX_TOKENS,
                     store=False,
                     stream=True,
                     **options,
@@ -216,11 +217,11 @@ class ClaudeClient:
                     model=self.model,
                     messages=request_messages,
                     system=system_prompt,
-                    max_tokens=MAX_OUTPUT_TOKENS,
+                    max_tokens=MAX_TOKENS,
                     **options,
                 ) as stream:
                     for event in stream:
-                        print(event, flush=True)
+                        #print(event, flush=True)
 
                         if event.type == "content_block_start":
                             block = event.content_block
@@ -235,8 +236,9 @@ class ClaudeClient:
                         elif event.type == "content_block_delta" and event.delta.type == "text_delta":
                             if event.delta.text:
                                 yield self.cleared_text_only(event.delta.text)
-                        # elif event.type == "content_block_stop":
-                        #     print(event, flush=True)
+                        elif event.type == "content_block_stop":
+                            if event.content_block.type == "text":
+                                has_text_block = False
                         elif event.type == "message_stop":
                             response = event.message
                             break
@@ -248,36 +250,40 @@ class ClaudeClient:
                 usage = response.usage
                 input_tokens = usage.input_tokens if usage else None
                 output_tokens = usage.output_tokens if usage else None
+    
                 if input_tokens is not None:
                     # Claude reports cached input separately from uncached input.
                     input_tokens += usage.cache_creation_input_tokens or 0
                     input_tokens += usage.cache_read_input_tokens or 0
                 total += TokenUsage(input_tokens, output_tokens, _add_counts(input_tokens, output_tokens))
-                if response.stop_reason != "tool_use":
+                if response.stop_reason == "max_tokens":
+                    yield "Maximum tokens reached.\n"
                     break
                 if calls_left <= 0:
                     raise RuntimeError("Claude returned tool calls while tools were disabled.")
+                #Handling tool calls
                 calls = [block for block in response.content if block.type == "tool_use"]
                 #print("Calls:", calls, flush=True)
-                if len(calls) != 1:
-                    raise RuntimeError("Expected one Claude tool call in this turn.")
+                if calls:
+                    # The SDK has assembled input_json_delta events into the tool's input.
+                    call = calls[0]
+                    yield f"\nTool call: {call.name}({call.input})\n"
+                    output, is_error = _run_read(call.name, call.input)
+                    result = {
+                        "type": "tool_result",
+                        "tool_use_id": call.id,
+                        "content": output,
+                        "is_error": is_error,
+                    }
+                    yield f"Tool output: {output}\n"
+                    request_messages.extend([
+                        {"role": "assistant", "content": response.content},
+                        {"role": "user", "content": [result]},
+                    ])
+                    calls_left -= 1
+                if response.stop_reason == "end_turn":
+                    break
 
-                # The SDK has assembled input_json_delta events into the tool's input.
-                call = calls[0]
-                yield f"\nTool call: {call.name}({call.input})\n"
-                output, is_error = _run_read(call.name, call.input)
-                result = {
-                    "type": "tool_result",
-                    "tool_use_id": call.id,
-                    "content": output,
-                    "is_error": is_error,
-                }
-                yield f"Tool output: {output}\n"
-                request_messages.extend([
-                    {"role": "assistant", "content": response.content},
-                    {"role": "user", "content": [result]},
-                ])
-                calls_left -= 1
         except anthropic.AuthenticationError:
             raise APIKeyRejectedError("The model API rejected the API key (HTTP 401).") from None
 

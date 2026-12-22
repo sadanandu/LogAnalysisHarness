@@ -89,6 +89,8 @@ def run_qna(
                             usage = event
                             break
                         answer_parts.append(event)
+                        #This is to handle text being shown on terminal when reading file. A bit unreadbale
+                        #but I will find a better way later TODO
                         if event.startswith(TOOL_OUTPUT_PREFIX):
                             if reading_path is not None and _read_finished(event):
                                 reading_path = None
