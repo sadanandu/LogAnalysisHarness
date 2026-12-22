@@ -1,4 +1,5 @@
-"""Restore and write JSONL transcripts for agent sessions."""
+"""Restore and write JSONL transcripts for agent sessions.
+   Note: Currently Files read are also stored in the session file, need better handling for it. TODO"""
 
 import json
 import os
