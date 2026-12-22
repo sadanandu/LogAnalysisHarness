@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import warnings
+from ast import literal_eval
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
@@ -17,6 +18,8 @@ from session_store import Exchange, append_turn, harness_home, open_session_file
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CLIENTS = {"openai": OpenAIClient, "claude": ClaudeClient}
+READ_CALL_PREFIX = "Tool call: read("
+TOOL_OUTPUT_PREFIX = "Tool output: "
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,31 @@ class ModelSettings:
     provider: str
     model: str
     api_key: str = field(repr=False)
+
+
+def _read_call_path(event: str) -> Optional[str]:
+    """Extract the path from a provider's formatted read call."""
+    call = event.strip()
+    if not call.startswith(READ_CALL_PREFIX) or not call.endswith(")"):
+        return None
+    try:
+        arguments = literal_eval(call[len(READ_CALL_PREFIX):-1])
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+    if isinstance(arguments, dict):
+        path = arguments.get("path")
+        if isinstance(path, str) and path:
+            return path
+    return None
+
+
+def _read_finished(event: str) -> bool:
+    """Recognize end of file or an error in a serialized read result."""
+    try:
+        result = json.loads(event[len(TOOL_OUTPUT_PREFIX):])
+    except json.JSONDecodeError:
+        return False
+    return isinstance(result, dict) and ("error" in result or result.get("next_offset") is None)
 
 
 def run_qna(
@@ -47,6 +75,10 @@ def run_qna(
 
         user_message = {"role": "user", "content": question}
         answer_parts: list[str] = []
+        reading_path = None
+        after_read_status = False
+        line_open = False
+        answer_started = False
         answer_text = None
         status = "failed"
         try:
@@ -56,13 +88,39 @@ def run_qna(
                         if isinstance(event, TokenUsage):
                             usage = event
                             break
-                        prefix = "Answer: " if not answer_parts else ""
-                        print(prefix + event, end="", flush=True)
                         answer_parts.append(event)
+                        if event.startswith(TOOL_OUTPUT_PREFIX):
+                            if reading_path is not None and _read_finished(event):
+                                reading_path = None
+                            continue
+
+                        path = _read_call_path(event)
+                        if path is not None:
+                            if path != reading_path:
+                                if line_open:
+                                    print()
+                                display_path = path if path.isprintable() else repr(path)
+                                print(f"Reading file: {display_path}", flush=True)
+                                after_read_status = True
+                                line_open = False
+                            reading_path = path
+                            continue
+
+                        if after_read_status:
+                            event = event.lstrip("\n")
+                        if not event:
+                            continue
+
+                        reading_path = None
+                        after_read_status = False
+                        prefix = "" if answer_started else "Answer: "
+                        print(prefix + event, end="", flush=True)
+                        answer_started = True
+                        line_open = not event.endswith("\n")
                     else:
                         raise RuntimeError("The model stream ended before the response finished.")
             finally:
-                if answer_parts:
+                if line_open:
                     print(flush=True)
             answer_text = "".join(answer_parts).strip() or None
             if answer_text is not None:
