@@ -28,11 +28,8 @@ python3 "$HOME/Projects/LogAnalysisHarness/src/agent.py"
 Replace both paths with your own. The CLI uses the folder you launch from to
 resolve relative log paths and find your previous conversation for that folder.
 
-On the first launch, choose `claude` and enter your API key. OpenAI support is
-currently untested. If you already saved a key in the project, press Enter to
-import it when prompted. The CLI saves the provider, model, and key in the
-owner-only `~/.log-analysis-harness/config.json` file and reuses them on later
-launches. Add `--configure` to your launch command to change the provider or key.
+On the first launch, choose `claude` and enter your API key. (OpenAI support is
+currently untested.) 
 
 At the first `Question` prompt, type this line and press Enter.
 
@@ -55,6 +52,31 @@ Answers stream to the terminal, followed by token counts. Enter one line at
 each `Question` prompt to ask a follow-up. The CLI sends earlier completed
 exchanges along with your new question. Press Ctrl+C to exit.
 
+```
+user@Mac test % python3 ../LogAnalysisHarness/src/agent.py 
+Session file: /Dummy/.log-analysis-harness/sessions/test--54e4e6c414a44c1a--20261222T081216.653583Z.jsonl
+Restored 0 completed exchange(s).
+Model: claude-haiku-5-5
+Question 1: Read ./run.log. How long did the download take, and what error stopped the restore? Cite the timestamps and error message.
+Reading file: ./run.log
+Answer: Thinking...
+**Download time: 12 seconds.** The download started at `10:00:00 INFO Download started` and completed at `10:00:12 INFO Download completed`.
+
+**Restore error:** The restore started at `10:00:13 INFO Restore started` and failed one second later with:
+
+`10:00:14 ERROR Restore failed: backup file missing`
+
+The log does not say which backup file was missing or where it was expected, so it doesn't establish why the file was absent. The download finished before the restore began, and the log doesn't show whether the download produced the backup file.
+Input tokens: 2506 | Output tokens: 377 | Total tokens: 2883
+
+Question 2: 
+```
+
+If you already saved a key in the project, press Enter to
+import it when prompted. The CLI saves the provider, model, and key in the
+owner-only `~/.log-analysis-harness/config.json` file and reuses them on later
+launches. Add `--configure` to your launch command to change the provider or key.
+
 ## Code layout
 
 - [`src/agent.py`](src/agent.py) runs the conversation loop, handles terminal
@@ -66,3 +88,29 @@ exchanges along with your new question. Press Ctrl+C to exit.
 
 The loop is kept explicit so you can follow each request, response, and exit
 condition. Local CLI behavior uses the Python standard library.
+
+
+## Design Choices
+
+1. Why a simple agent loop and no framework?
+-> I wanted to learn the working without any abstraction. Plus this gives me more control to keep things simple and customized to my use case.
+
+2. What about Agent= Model + Harness? 
+-> Here the api key handling, conversation loop, session storage, output handling on terminal, tools usage, system prompt are parts of my harness. Although most of things in harness are model/provider agnostic, currently handling for streaming events is 
+put inside Claude client, this needs to be seprated out.
+
+3. Why sessions are stored as jsonl?
+-> Each launch creates a new a jsonl file for that folder+timestamp to store the session data. This includes question answer turns, responses, files read as well. This can help users resume analyzing already read logs. I did not want to use databse as that would have been overkill for an apend only log usecase , also no need of search here. So I decided to go with jsonl which is made for append only scenarios. Added benefit is that any issue in any one turn only damages that turn, rest of the session data remain available for use on next launch. 
+
+4. Why use SDK vs REST API ?
+-> I started with REST API but SDK provides some advantages over API, like streaming events handling is inbuilt. I might need different handling for each provider if the events emitted are different but thats a problem for future. 
+
+5. Why only one tool of read file ? Why no grep?
+-> This again boils down to simplicity. I did not want to execute any kind of command, because logs can contain commands as well. My prior experiences with selective reading of logs, documented here https://substack.com/@sadanandupase782877/note/p-229546132?utm_source=notes-share-action&r=1gj952 , also influenced this choice.
+
+6. Whats in store for future?
+-> I plan to add a skills support , where in user will give log domain specific details in the skill file , this will help 
+to analyze logs in much better way and make this harness customizable. 
+ 
+
+ 
