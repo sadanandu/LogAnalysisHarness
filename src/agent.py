@@ -6,13 +6,14 @@ import sys
 import warnings
 from ast import literal_eval
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict, dataclass, field
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NoReturn, Optional, TextIO
 
+from phoenix_tracer import configure_tracing, mark_failed, set_span_value, trace_span
 from providers import APIKeyRejectedError, AnswerStream, ClaudeClient, Message, OpenAIClient, TokenUsage
 from session_store import Exchange, append_turn, harness_home, open_session_file
 
@@ -75,71 +76,110 @@ def run_qna(
 
         user_message = {"role": "user", "content": question}
         answer_parts: list[str] = []
+        visible_answer_parts: list[str] = []
         reading_path = None
         after_read_status = False
         line_open = False
         answer_started = False
         answer_text = None
+        next_exchange: list[Message] = []
         status = "failed"
-        try:
+        with trace_span("qna.turn", "AGENT", {"harness.turn.number": round_number}, input_value=question) as span:
             try:
-                with closing(stream_answer(messages + [user_message])) as stream:
-                    for event in stream:
-                        if isinstance(event, TokenUsage):
-                            usage = event
-                            break
-                        answer_parts.append(event)
-                        #This is to handle text being shown on terminal when reading file. A bit unreadbale
-                        #but I will find a better way later TODO
-                        if event.startswith(TOOL_OUTPUT_PREFIX):
-                            if reading_path is not None and _read_finished(event):
-                                reading_path = None
-                            continue
+                with trace_span(
+                    "context.load",
+                    "CHAIN",
+                    {"harness.context.message_count": len(messages) + 1},
+                    input_value={"previous_message_count": len(messages), "question": question},
+                ) as context_span:
+                    request_messages = messages + [user_message]
+                    set_span_value(context_span, "output", request_messages)
+                try:
+                    with closing(stream_answer(request_messages)) as stream:
+                        for event in stream:
+                            if isinstance(event, TokenUsage):
+                                usage = event
+                                break
+                            answer_parts.append(event)
+                            #This is to handle text being shown on terminal when reading file. A bit unreadbale
+                            #but I will find a better way later TODO
+                            if event.startswith(TOOL_OUTPUT_PREFIX):
+                                if reading_path is not None and _read_finished(event):
+                                    reading_path = None
+                                continue
 
-                        path = _read_call_path(event)
-                        if path is not None:
-                            if path != reading_path:
-                                if line_open:
-                                    print()
-                                display_path = path if path.isprintable() else repr(path)
-                                print(f"Reading file: {display_path}", flush=True)
-                                after_read_status = True
-                                line_open = False
-                            reading_path = path
-                            continue
+                            path = _read_call_path(event)
+                            if path is not None:
+                                if path != reading_path:
+                                    if line_open:
+                                        print()
+                                    display_path = path if path.isprintable() else repr(path)
+                                    print(f"Reading file: {display_path}", flush=True)
+                                    after_read_status = True
+                                    line_open = False
+                                reading_path = path
+                                continue
 
-                        if after_read_status:
-                            event = event.lstrip("\n")
-                        if not event:
-                            continue
+                            if after_read_status:
+                                event = event.lstrip("\n")
+                            if not event:
+                                continue
 
-                        reading_path = None
-                        after_read_status = False
-                        prefix = "" if answer_started else "Answer: "
-                        print(prefix + event, end="", flush=True)
-                        answer_started = True
-                        line_open = not event.endswith("\n")
-                    else:
-                        raise RuntimeError("The model stream ended before the response finished.")
+                            reading_path = None
+                            after_read_status = False
+                            prefix = "" if answer_started else "Answer: "
+                            print(prefix + event, end="", flush=True)
+                            if span is not None and event not in ("Thinking...\n", "Maximum tokens reached.\n"):
+                                visible_answer_parts.append(event)
+                            answer_started = True
+                            line_open = not event.endswith("\n")
+                        else:
+                            raise RuntimeError("The model stream ended before the response finished.")
+                finally:
+                    if line_open:
+                        print(flush=True)
+                answer_text = "".join(answer_parts).strip() or None
+                if answer_text is not None:
+                    with trace_span(
+                        "context.update", "CHAIN", input_value={"question": question, "response": answer_text}
+                    ) as context_span:
+                        next_exchange = [user_message, {"role": "assistant", "content": answer_text}]
+                        set_span_value(context_span, "output", next_exchange)
+                    status = "completed"
+            except KeyboardInterrupt:
+                status = "interrupted"
+                raise
+            except APIKeyRejectedError:
+                raise
+            except RuntimeError as error:
+                print(f"Error: {error}", file=sys.stderr)
+                continue
+            except Exception as error:
+                print(f"Error: Could not get a model reply ({type(error).__name__}).", file=sys.stderr)
+                continue
             finally:
-                if line_open:
-                    print(flush=True)
-            answer_text = "".join(answer_parts).strip() or None
-            if answer_text is not None:
-                status = "completed"
-        except KeyboardInterrupt:
-            status = "interrupted"
-            raise
-        except APIKeyRejectedError:
-            raise
-        except RuntimeError as error:
-            print(f"Error: {error}", file=sys.stderr)
-            continue
-        except Exception as error:
-            print(f"Error: Could not get a model reply ({type(error).__name__}).", file=sys.stderr)
-            continue
-        finally:
-            append_turn(session_file, question, answer_text, status)
+                try:
+                    with trace_span(
+                        "session.save",
+                        "CHAIN",
+                        {"harness.session.record_status": status},
+                        input_value={"question": question, "response": answer_text, "status": status},
+                    ) as save_span:
+                        append_turn(session_file, question, answer_text, status)
+                        set_span_value(save_span, "output", {"saved": True})
+                except KeyboardInterrupt:
+                    status = "interrupted"
+                    raise
+                except Exception:
+                    status = "failed"
+                    raise
+                finally:
+                    if span is not None:
+                        set_span_value(span, "output", "".join(visible_answer_parts).strip() or None)
+                        span.set_attribute("harness.turn.outcome", status)
+                        if status == "failed":
+                            mark_failed(span)
+            messages.extend(next_exchange)
         print(
             f"Input tokens: {format_token_count(usage.input_tokens)} | "
             f"Output tokens: {format_token_count(usage.output_tokens)} | "
@@ -148,7 +188,6 @@ def run_qna(
         if answer_text is None:
             print("Error: The model returned no text answer.", file=sys.stderr)
             continue
-        messages.extend([user_message, {"role": "assistant", "content": answer_text}])
         round_number += 1
 
 
@@ -221,14 +260,26 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="resume an older transcript for the current working directory")
     parser.add_argument("--configure", action="store_true",
                         help="choose a new provider and API key before starting the session")
+    parser.add_argument("--trace", action="store_true",
+                        help="send spans, including their inputs and outputs, to Phoenix")
     args = parser.parse_args(argv)
     try:
         config_file = harness_home() / "config.json"
         settings = None if args.configure else load_model_settings(config_file)
         if settings is None:
             settings = configure_model(config_file)
-
-        with open_session_file(args.resume) as (session_file, exchanges):
+        tracing = configure_tracing(settings.provider, settings.model) if args.trace else nullcontext()
+        with tracing, ExitStack() as resources:
+            with trace_span(
+                "session.load", "CHAIN", input_value={"resume": str(args.resume) if args.resume else None}
+            ) as span:
+                session_file, exchanges = resources.enter_context(open_session_file(args.resume))
+                if span is not None:
+                    set_span_value(span, "output", {
+                        "session_file": Path(session_file.name).name,
+                        "restored_turns": len(exchanges),
+                    })
+                    span.set_attribute("harness.session.restored_turns", len(exchanges))
             print(f"Session file: {session_file.name}")
             print(f"Restored {len(exchanges)} completed exchange(s).")
             client = CLIENTS[settings.provider](settings.api_key)
