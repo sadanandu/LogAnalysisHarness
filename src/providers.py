@@ -95,7 +95,7 @@ def _model_trace_items(items: list) -> list[dict]:
 def _run_read(name: str, arguments: object) -> tuple[str, bool]:
     """Return serialized tool output and whether it represents an error."""
     with trace_span(
-        "tool.run", "TOOL", {"tool.name": "read", "harness.tool.outcome": "failed"}, input_value=arguments
+        "TOOL: read", "TOOL", {"tool.name": "read", "harness.tool.outcome": "failed"}, input_value=arguments
     ) as span:
         try:
             #print(f"Tool call: {name}({arguments})", flush=True)
@@ -174,7 +174,7 @@ class OpenAIClient:
                 response = None
                 outcome = "completed"
                 with trace_span(
-                    "model.call", "LLM", {"llm.provider": "openai", "llm.model_name": self.model}
+                    "LLM", "LLM", {"llm.provider": "openai", "llm.model_name": self.model}
                 ) as span:
                     if span is not None:
                         set_span_value(span, "input", _model_trace_items(request_items))
@@ -288,7 +288,7 @@ class ClaudeClient:
                     options["tool_choice"] = {"type": "none"}
                 response = None
                 with trace_span(
-                    "model.call", "LLM", {"llm.provider": "anthropic", "llm.model_name": self.model}
+                    "LLM", "LLM", {"llm.provider": "anthropic", "llm.model_name": self.model}
                 ) as span:
                     if span is not None:
                         set_span_value(span, "input", {

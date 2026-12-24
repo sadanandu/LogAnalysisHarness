@@ -84,10 +84,10 @@ def run_qna(
         answer_text = None
         next_exchange: list[Message] = []
         status = "failed"
-        with trace_span("qna.turn", "AGENT", {"harness.turn.number": round_number}, input_value=question) as span:
+        with trace_span("AGENT: Q&A turn", "AGENT", {"harness.turn.number": round_number}, input_value=question) as span:
             try:
                 with trace_span(
-                    "context.load",
+                    "CHAIN: Load context",
                     "CHAIN",
                     {"harness.context.message_count": len(messages) + 1},
                     input_value={"previous_message_count": len(messages), "question": question},
@@ -141,7 +141,7 @@ def run_qna(
                 answer_text = "".join(answer_parts).strip() or None
                 if answer_text is not None:
                     with trace_span(
-                        "context.update", "CHAIN", input_value={"question": question, "response": answer_text}
+                        "CHAIN: Update context", "CHAIN", input_value={"question": question, "response": answer_text}
                     ) as context_span:
                         next_exchange = [user_message, {"role": "assistant", "content": answer_text}]
                         set_span_value(context_span, "output", next_exchange)
@@ -160,7 +160,7 @@ def run_qna(
             finally:
                 try:
                     with trace_span(
-                        "session.save",
+                        "CHAIN: Save session",
                         "CHAIN",
                         {"harness.session.record_status": status},
                         input_value={"question": question, "response": answer_text, "status": status},
@@ -271,7 +271,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         tracing = configure_tracing(settings.provider, settings.model) if args.trace else nullcontext()
         with tracing, ExitStack() as resources:
             with trace_span(
-                "session.load", "CHAIN", input_value={"resume": str(args.resume) if args.resume else None}
+                "CHAIN: Load session", "CHAIN", input_value={"resume": str(args.resume) if args.resume else None}
             ) as span:
                 session_file, exchanges = resources.enter_context(open_session_file(args.resume))
                 if span is not None:
