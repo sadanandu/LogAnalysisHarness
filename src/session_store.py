@@ -17,6 +17,7 @@ Exchange = tuple[str, str]
 
 
 def harness_home() -> Path:
+    """Return the directory for the user's settings and session transcripts."""
     return Path.home() / ".log-analysis-harness"
 
 
@@ -119,6 +120,7 @@ def _read_exchanges(path: Path, working_dir: Path) -> Optional[list[Exchange]]:
 
 
 def _read_record(path: Path, line_number: int, line: bytes) -> Optional[dict]:
+    """Decode a JSONL object, returning None for a truncated final line."""
     try:
         record = json.loads(line)
     except ValueError as error:
@@ -141,6 +143,7 @@ def append_turn(session_file: TextIO, question: str, response: Optional[str], st
 
 
 def _write_record(session_file: TextIO, record: dict[str, Optional[str]]) -> None:
+    """Write and flush a JSONL record, including the file name in write errors."""
     try:
         session_file.write(json.dumps(record) + "\n")
         session_file.flush()

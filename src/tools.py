@@ -18,6 +18,7 @@ class ReadResult(TypedDict):
 
 
 def _open_nonblocking(path: str, flags: int) -> int:
+    """Open the path with the nonblocking flag when the platform supports it."""
     # A path replaced by a FIFO between stat and open must not block the reader.
     return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
 

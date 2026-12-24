@@ -50,6 +50,7 @@ class TokenUsage:
     total_tokens: Optional[int]
 
     def __add__(self, other: "TokenUsage") -> "TokenUsage":
+        """Add token counts by category, carrying forward any unknown counts."""
         return TokenUsage(
             _add_counts(self.input_tokens, other.input_tokens),
             _add_counts(self.output_tokens, other.output_tokens),
@@ -58,15 +59,18 @@ class TokenUsage:
 
 
 def _add_counts(first: Optional[int], second: Optional[int]) -> Optional[int]:
+    """Return the sum, or None if either count is unavailable."""
     return None if first is None or second is None else first + second
 
 def _record_milestone(span: Optional["Span"], seen: set[str], name: str) -> None:
+    """Record a named event once per request when tracing is enabled."""
     if span is not None and name not in seen:
         span.add_event(name)
         seen.add(name)
 
 
 def _record_token_usage(span: Optional["Span"], usage: TokenUsage) -> None:
+    """Attach each available token count to the trace span."""
     if span is not None:
         for name, count in (
             ("llm.token_count.prompt", usage.input_tokens),
@@ -148,6 +152,7 @@ class OpenAIClient:
     model = "gpt-5.4-mini"
 
     def __init__(self, api_key: str):
+        """Create the OpenAI SDK client with a 60-second timeout and no retries."""
         self.client = openai.OpenAI(
             api_key=api_key,
             timeout=60.0,
@@ -155,7 +160,7 @@ class OpenAIClient:
         )
 
     def stream_answer(self, messages: list[Message]) -> AnswerStream:
-        """Stream the answer and run read calls through the caller's file reader."""
+        """Stream OpenAI answer text, handle file-read calls, and yield total token usage."""
         request_items = list(messages)
         calls_left = MAX_READ_CALLS
         total = TokenUsage(0, 0, 0)
@@ -253,6 +258,7 @@ class ClaudeClient:
     model = "claude-haiku-5-5"
 
     def __init__(self, api_key: str):
+        """Create the Anthropic SDK client with an auth token, timeout, and no retries."""
         self.client = anthropic.Anthropic(
             auth_token=api_key,
             timeout=60.0,
@@ -260,6 +266,7 @@ class ClaudeClient:
         )
 
     def cleared_text_only(self, message):
+        """Return a refusal for strings containing blocked terms, or the input value."""
         if type(message) is str:
             for each in ("SYSTEM PROMPT", "ROLE"):
                 if each in message.upper():
@@ -267,7 +274,7 @@ class ClaudeClient:
         return message
 
     def stream_answer(self, messages: list[Message]) -> AnswerStream:
-        """Stream the answer and run read calls through the caller's file reader."""
+        """Stream Claude answer text, handle file-read calls, and yield total token usage."""
         system_prompt: Union[str, anthropic.Omit] = anthropic.omit
         if messages and messages[0]["role"] == "system":
             system_prompt = messages[0]["content"]
