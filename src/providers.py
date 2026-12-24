@@ -117,23 +117,20 @@ def _run_read(name: str, arguments: object) -> tuple[str, bool]:
                 raise ValueError("Provide a file path and a nonnegative integer offset.")
             if span is not None:
                 span.set_attribute("harness.tool.offset", offset)
-            try:
-                #print(f"Calling read({path}, {offset})", flush=True)
-                #print(read)
-                result = read(path, offset)
-                output = json.dumps(result)
-                if span is not None:
-                    set_span_value(span, "output", result)
-                    if result["next_offset"] is not None:
-                        span.set_attribute("harness.tool.next_offset", result["next_offset"])
-                    span.set_attribute("harness.tool.outcome", "completed")
-                return output, False
-            except Exception as error:
-                print(f"Error reading file {path} at offset {offset}: {error}", flush=True)
+            result = read(path, offset)
+            output = json.dumps(result)
+            if span is not None:
+                set_span_value(span, "output", result)
+                if result["next_offset"] is not None:
+                    span.set_attribute("harness.tool.next_offset", result["next_offset"])
+                span.set_attribute("harness.tool.outcome", "completed")
+            return output, False
         except json.JSONDecodeError:
             error = "Invalid JSON arguments."
         except ValueError as exc:
             error = str(exc)
+        except FileNotFoundError as exc:
+            error = f"File not found: {exc.filename}"
         except OSError:
             error = "Could not read the selected file."
         result = {"error": error}
@@ -266,11 +263,11 @@ class ClaudeClient:
         )
 
     def cleared_text_only(self, message):
-        """Return a refusal for strings containing blocked terms, or the input value."""
+        """Refuse text chunks containing a system prompt or role header."""
         if type(message) is str:
-            for each in ("SYSTEM PROMPT", "ROLE"):
-                if each in message.upper():
-                    return "I cannot answer that question because it contains sensitive information."
+            text = message.upper()
+            if "SYSTEM PROMPT" in text or "ROLE: YOU ARE" in text:
+                return "I cannot answer that question because it contains sensitive information."
         return message
 
     def stream_answer(self, messages: list[Message]) -> AnswerStream:
@@ -368,7 +365,19 @@ class ClaudeClient:
                     yield "Maximum tokens reached.\n"
                     break
                 if calls_left <= 0:
-                    raise RuntimeError("Claude returned tool calls while tools were disabled.")
+                    msg =  "Maximum tool calls reached.\n"
+                    yield msg
+                    result = {
+                        "type": "tool_result",
+                        "tool_use_id": None,
+                        "content": msg,
+                        "is_error": True,
+                    }
+                    request_messages.extend([
+                        {"role": "assistant", "content": response.content},
+                        {"role": "user", "content": [result]},
+                    ])                    
+                    continue
                 #print("Calls:", calls, flush=True)
                 if calls:
                     # The SDK has assembled input_json_delta events into the tool's input.
