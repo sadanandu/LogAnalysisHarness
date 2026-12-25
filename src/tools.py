@@ -1,4 +1,4 @@
-"""Open and read files beneath an approved read-only log directory."""
+"""Open and read files within the approved log scope."""
 
 import codecs
 import os
@@ -34,8 +34,14 @@ class ReadResult(TypedDict):
 class LogDirectory:
     fd: int
     mount: tuple[int, ...]
-    inode: int
     selected_file: Optional[str] = None
+    require_read_only_mount: bool = True
+
+
+@dataclass(frozen=True)
+class LogFile:
+    fd: int
+    name: str
 
 
 def _validate_source_path(source: Path) -> None:
@@ -132,18 +138,18 @@ def _linux_mount_id(fd: int) -> int:
     return mount_id
 
 
-def read_only_mount(fd: int, info: os.stat_result) -> tuple[int, ...]:
+def _mount_identity(fd: int, info: os.stat_result, *, require_read_only: bool = True) -> tuple[int, ...]:
     """Return the filesystem and device identities for an opened descriptor."""
     fs = os.fstatvfs(fd)
-    if not fs.f_flag & os.ST_RDONLY:
+    if require_read_only and not fs.f_flag & os.ST_RDONLY:
         raise ValueError("File tools require a log directory on a read-only mount.")
     filesystem = getattr(fs, "f_fsid", None)
     if filesystem is None:
-        raise ValueError("Could not identify the read-only log mount.")
+        raise ValueError("Could not identify the log mount.")
     if sys.platform == "linux":
         return filesystem, info.st_dev, _linux_mount_id(fd)
     if not filesystem or not info.st_dev:
-        raise ValueError("Could not identify the read-only log mount.")
+        raise ValueError("Could not identify the log mount.")
     return filesystem, info.st_dev
 
 
@@ -154,20 +160,54 @@ def open_log_root(path: Path, *, selected_file: Optional[str] = None) -> Iterato
     fd = os.open(path, DIRECTORY_FLAGS)
     try:
         info = os.fstat(fd)
-        yield LogDirectory(fd, read_only_mount(fd, info), info.st_ino, selected_file)
+        yield LogDirectory(fd, _mount_identity(fd, info), selected_file)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_live_log_source(
+    path: Path, *, selected_file: Optional[str], device: int, inode: int,
+) -> Iterator[LogDirectory | LogFile]:
+    """Reopen the pinned macOS source without crossing a symlink."""
+    _validate_source_path(path)
+    if selected_file is not None and (path.name != selected_file or path_parts(selected_file) != [selected_file]):
+        raise ValueError("Provide a single log filename.")
+    nofollow_any = getattr(os, "O_NOFOLLOW_ANY", None)
+    if nofollow_any is None:
+        raise ValueError("Live log access requires macOS support for O_NOFOLLOW_ANY.")
+
+    # Darwin requires O_NOFOLLOW_ANY in place of O_NOFOLLOW.
+    flags = (FILE_FLAGS if selected_file is not None else DIRECTORY_FLAGS) & ~os.O_NOFOLLOW
+    fd = os.open(path, flags | nofollow_any)
+    try:
+        info = os.fstat(fd)
+        is_expected_type = stat.S_ISREG if selected_file is not None else stat.S_ISDIR
+        if not is_expected_type(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode):
+            raise PermissionError("The approved log source changed during startup.")
+        if selected_file is not None:
+            yield LogFile(fd, selected_file)
+        else:
+            identity = _mount_identity(fd, info, require_read_only=False)
+            yield LogDirectory(fd, identity, require_read_only_mount=False)
     finally:
         os.close(fd)
 
 
 def _check_mount(root: LogDirectory, fd: int, info: os.stat_result) -> None:
-    if read_only_mount(fd, info) != root.mount:
+    if _mount_identity(fd, info, require_read_only=root.require_read_only_mount) != root.mount:
         raise ValueError("File tools cannot cross a mount boundary.")
 
 
 @contextmanager
-def open_log_file(root: LogDirectory, path: str) -> Iterator[tuple[int, os.stat_result]]:
+def open_log_file(root: LogDirectory | LogFile, path: str) -> Iterator[tuple[int, os.stat_result]]:
     """Walk from the open root and keep the checked descriptors alive."""
     parts = path_parts(path)
+    if isinstance(root, LogFile):
+        if parts != [root.name]:
+            raise FileNotFoundError(path)
+        yield root.fd, os.fstat(root.fd)
+        return
     if root.selected_file is not None and parts != [root.selected_file]:
         raise FileNotFoundError(path)
     with ExitStack() as stack:
@@ -188,13 +228,13 @@ def open_log_file(root: LogDirectory, path: str) -> Iterator[tuple[int, os.stat_
             raise ValueError("read requires a regular file.")
         if root.selected_file is not None and sys.platform == "linux":
             # A single-file bind mount is separate from its empty parent mount.
-            read_only_mount(fd, info)
+            _mount_identity(fd, info)
         else:
             _check_mount(root, fd, info)
         yield fd, info
 
 
-def read(root: LogDirectory, path: str, offset: int = 0) -> ReadResult:
+def read(root: LogDirectory | LogFile, path: str, offset: int = 0) -> ReadResult:
     """Read at most 30 KiB, leaving unfinished UTF-8 for the next page."""
     validate_offset(offset)
     with open_log_file(root, path) as (fd, info):

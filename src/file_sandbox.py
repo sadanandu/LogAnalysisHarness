@@ -5,6 +5,7 @@ import json
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -12,14 +13,13 @@ from contextlib import ExitStack, suppress
 from functools import lru_cache
 from pathlib import Path
 from shutil import which
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic
 from typing import Optional
 
 from file_worker import MEMORY_BYTES
-from log_mount import read_only_log_path
 from phoenix_tracer import trace_span
-from tools import MAX_OFFSET, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ReadResult, open_log_root, open_log_source
+from tools import MAX_OFFSET, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ReadResult, open_log_source
 
 
 SRT_VERSION = "0.0.84"
@@ -165,7 +165,7 @@ def _wait_ready(fd: int, deadline: float, *, writing: bool = False, monitored_pi
 
 
 class SRTWorker:
-    """Own the approved mount and start a fresh sandbox process for each call."""
+    """Pin the approved source and start a fresh sandbox process for each call."""
 
     def __init__(self, source: Path):
         self.source = source
@@ -173,7 +173,7 @@ class SRTWorker:
         self._private: Optional[TemporaryDirectory] = None
         self._mac_launch: Optional[tuple[list[str], dict]] = None
         self._monitored_pid: Optional[int] = None
-        self._log_mount = ExitStack()
+        self._pinned_source = ExitStack()
 
     def _prepare_darwin(self, python: Path, stdlib: Path, private: Path) -> tuple[list[str], dict]:
         if self._mac_launch is None:
@@ -195,15 +195,14 @@ class SRTWorker:
             if version.stdout.strip() != SRT_VERSION.encode("ascii"):
                 raise FileWorkerError(f"Sandboxed file tools require SRT version {SRT_VERSION}.")
 
-            log_path, selected = self._log_mount.enter_context(read_only_log_path(self.source))
-            with open_log_root(log_path) as root:
-                mount, inode = root.mount, root.inode
-            settings.write_text(json.dumps(sandbox_settings(log_path, python, stdlib)), encoding="utf-8")
+            _, info = self._pinned_source.enter_context(open_log_source(self.source))
+            selected = self.source.name if stat.S_ISREG(info.st_mode) else None
+            settings.write_text(json.dumps(sandbox_settings(self.source, python, stdlib)), encoding="utf-8")
             self._mac_launch = (
                 [*launcher, "--settings", str(settings), "--", str(python),
                  "-I", "-S", "-B", "-c", WORKER_CODE, str(SOURCE_DIR)],
-                {"op": "open", "root": str(log_path), "settings": str(settings), "mount": mount, "inode": inode,
-                 "selected_file": selected},
+                {"op": "open", "backend": "darwin", "root": str(self.source), "settings": str(settings),
+                 "device": info.st_dev, "inode": info.st_ino, "selected_file": selected},
             )
         return self._mac_launch
 
@@ -222,9 +221,16 @@ class SRTWorker:
             if sys.platform != "darwin" and not sys.platform.startswith("linux"):
                 raise FileWorkerError("Sandboxed file tools require macOS or Linux.")
             if self._private is None:
-                self._private = TemporaryDirectory(
-                    prefix="harness-srt-", dir="/private/tmp" if sys.platform == "darwin" else "/tmp"
-                )
+                scratch = Path("/tmp")
+                if sys.platform == "darwin":
+                    scratch = Path("/private/tmp")
+                    # Keep the SRT settings outside the live readable source.
+                    scope = Path(str(self.source).casefold())
+                    if scratch.is_relative_to(scope):
+                        scratch = Path(gettempdir()).resolve(strict=True)
+                        if Path(str(scratch).casefold()).is_relative_to(scope):
+                            raise FileWorkerError("No worker settings directory is available outside the approved logs.")
+                self._private = TemporaryDirectory(prefix="harness-srt-", dir=scratch)
             private = Path(self._private.name)
             # The installed interpreter and fixed worker files are trusted independently
             # of the selected logs, including when the launch directory is this repository.
@@ -243,7 +249,7 @@ class SRTWorker:
             ready = self._exchange(init, START_TIMEOUT)
             pid = ready.get("pid")
             if ready.keys() != {"ready", "pid"} or ready["ready"] is not True or type(pid) is not int or pid <= 0:
-                raise FileWorkerError("The file worker did not confirm the sandbox and log mount.")
+                raise FileWorkerError("The file worker did not confirm the sandbox and log source.")
             if sys.platform == "darwin":
                 if os.getpgid(pid) != self._process.pid:
                     raise FileWorkerError("Could not identify the macOS file worker process.")
@@ -317,7 +323,7 @@ class SRTWorker:
         except (OSError, subprocess.CalledProcessError):
             self.close()
             if starting:
-                raise FileWorkerError("Could not start the SRT worker on the approved read-only mount.") from None
+                raise FileWorkerError("Could not start the SRT worker on the approved log source.") from None
             raise FileWorkerError("Could not communicate with the SRT worker.") from None
         except BaseException:
             self.close()
@@ -363,7 +369,7 @@ class SRTWorker:
             self._stop(force=True)
         finally:
             try:
-                self._log_mount.close()
+                self._pinned_source.close()
             finally:
                 if private is not None:
                     private.cleanup()

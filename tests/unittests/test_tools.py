@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from tools import open_log_root, open_log_source, read  # noqa: E402
+from tools import open_live_log_source, open_log_root, open_log_source, read  # noqa: E402
 
 
 class SourcePathTests(unittest.TestCase):
@@ -50,6 +50,78 @@ class SourcePathTests(unittest.TestCase):
                 with self.assertRaises(ValueError), open_log_source(source):
                     self.fail("Opened a protected or invalid host log path")
                 open_path.assert_not_called()
+
+    def test_live_single_file_opens_exact_source_read_only(self):
+        sibling = self.directory / "sibling.log"
+        sibling.write_text("unselected")
+        info = self.log.stat()
+        nofollow_any = getattr(os, "O_NOFOLLOW_ANY", os.O_NOFOLLOW)
+
+        with (
+            patch.object(os, "O_NOFOLLOW_ANY", nofollow_any, create=True),
+            patch("tools.os.open", wraps=os.open) as open_source,
+            open_live_log_source(self.log, selected_file=self.log.name, device=info.st_dev, inode=info.st_ino) as root,
+        ):
+            open_source.assert_called_once_with(self.log, os.O_RDONLY | os.O_NONBLOCK | nofollow_any)
+            self.assertEqual(read(root, self.log.name)["text"], "approved")
+            with self.assertRaises(FileNotFoundError):
+                read(root, sibling.name)
+
+    def test_live_source_rejects_a_changed_inode(self):
+        info = self.log.stat()
+        with (
+            patch.object(os, "O_NOFOLLOW_ANY", getattr(os, "O_NOFOLLOW_ANY", os.O_NOFOLLOW), create=True),
+            self.assertRaisesRegex(PermissionError, "approved log source changed"),
+            open_live_log_source(self.log, selected_file=self.log.name, device=info.st_dev, inode=info.st_ino + 1),
+        ):
+            self.fail("Opened a file with a different inode")
+
+    def test_live_source_rejects_a_fifo_even_with_the_expected_identity(self):
+        pipe = self.directory / "pipe.log"
+        os.mkfifo(pipe)
+        info = pipe.stat()
+        with (
+            patch.object(os, "O_NOFOLLOW_ANY", getattr(os, "O_NOFOLLOW_ANY", os.O_NOFOLLOW), create=True),
+            self.assertRaisesRegex(PermissionError, "approved log source changed"),
+            open_live_log_source(pipe, selected_file=pipe.name, device=info.st_dev, inode=info.st_ino),
+        ):
+            self.fail("Accepted a FIFO as a log")
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW_ANY"), "requires macOS O_NOFOLLOW_ANY")
+    def test_live_source_rejects_symlinks_in_the_absolute_path(self):
+        info = self.log.stat()
+        directory_link = self.directory / "directory-link"
+        directory_link.symlink_to(self.directory, target_is_directory=True)
+        file_link = self.directory / "file-link.log"
+        file_link.symlink_to(self.log)
+
+        for source in (file_link, directory_link / self.log.name):
+            with (
+                self.subTest(source=source),
+                self.assertRaises(OSError),
+                open_live_log_source(source, selected_file=source.name, device=info.st_dev, inode=info.st_ino),
+            ):
+                self.fail("Opened a symlinked log path")
+
+    def test_live_writable_directory_still_rejects_crossing_mounts(self):
+        nested = self.directory / "nested"
+        nested.mkdir()
+        (nested / "run.log").write_text("different mount")
+        info = self.directory.stat()
+        nested_inode = nested.stat().st_ino
+
+        def filesystem(fd):
+            return SimpleNamespace(f_flag=0, f_fsid=10 + (os.fstat(fd).st_ino == nested_inode))
+
+        with (
+            patch.object(os, "O_NOFOLLOW_ANY", getattr(os, "O_NOFOLLOW_ANY", os.O_NOFOLLOW), create=True),
+            patch("tools.sys.platform", "darwin"),
+            patch("tools.os.fstatvfs", side_effect=filesystem),
+            open_live_log_source(self.directory, selected_file=None, device=info.st_dev, inode=info.st_ino) as root,
+        ):
+            self.assertEqual(read(root, self.log.name)["text"], "approved")
+            with self.assertRaisesRegex(ValueError, "mount boundary"):
+                read(root, "nested/run.log")
 
 
 class FileToolTests(unittest.TestCase):

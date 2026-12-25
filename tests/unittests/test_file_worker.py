@@ -7,7 +7,6 @@ import resource
 import sys
 import unittest
 from contextlib import ExitStack, nullcontext
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -20,16 +19,18 @@ from tools import LogDirectory  # noqa: E402
 
 class FileWorkerStartupTests(unittest.TestCase):
     def setUp(self):
-        self.root = LogDirectory(fd=7, mount=(12, 34), inode=56)
+        self.root = LogDirectory(fd=7, mount=(12, 34))
+        self.inode = 56
         self.root_path = Path("/approved-logs")
         self.settings_path = "/host/settings.json"
         self.request = {"op": "read", "path": "jobs/run.log", "offset": 3}
         init = {
             "op": "open",
+            "backend": "darwin",
             "root": str(self.root_path),
             "settings": self.settings_path,
-            "mount": self.root.mount,
-            "inode": self.root.inode,
+            "device": self.root.mount[1],
+            "inode": self.inode,
         }
         messages = (init, self.request)
         incoming = io.BytesIO(b"".join((json.dumps(message) + "\n").encode("ascii") for message in messages))
@@ -52,6 +53,9 @@ class FileWorkerStartupTests(unittest.TestCase):
         self.open_root = patches.enter_context(
             patch.object(file_worker, "open_log_root", return_value=nullcontext(self.root))
         )
+        self.open_live_source = patches.enter_context(
+            patch.object(file_worker, "open_live_log_source", return_value=nullcontext(self.root))
+        )
         self.read = patches.enter_context(patch.object(file_worker, "read"))
 
     def assert_startup_rejected(self, reason):
@@ -68,21 +72,16 @@ class FileWorkerStartupTests(unittest.TestCase):
 
         self.worker_os.open.assert_called_once_with(self.settings_path, os.O_RDONLY)
         self.worker_os.close.assert_called_once_with(11)
-        self.open_root.assert_not_called()
+        self.open_live_source.assert_not_called()
 
-    def test_mount_mismatch_rejects_startup(self):
-        self.open_root.return_value = nullcontext(replace(self.root, mount=(12, 99)))
+    def test_live_source_mismatch_rejects_startup(self):
+        self.open_live_source.side_effect = PermissionError("The approved log source changed during startup.")
 
-        self.assert_startup_rejected("approved log root changed during startup")
+        self.assert_startup_rejected("approved log source changed during startup")
 
-        self.open_root.assert_called_once_with(self.root_path, selected_file=None)
-
-    def test_inode_mismatch_rejects_startup(self):
-        self.open_root.return_value = nullcontext(replace(self.root, inode=99))
-
-        self.assert_startup_rejected("approved log root changed during startup")
-
-        self.open_root.assert_called_once_with(self.root_path, selected_file=None)
+        self.open_live_source.assert_called_once_with(
+            self.root_path, selected_file=None, device=self.root.mount[1], inode=self.inode
+        )
 
     def test_denied_settings_and_matching_root_allow_reads_after_readiness(self):
         result = {"header": "file", "text": "log contents", "footer": "end", "next_offset": None}
@@ -99,7 +98,9 @@ class FileWorkerStartupTests(unittest.TestCase):
 
         self.worker_os.open.assert_called_once_with(self.settings_path, os.O_RDONLY)
         self.worker_os.close.assert_not_called()
-        self.open_root.assert_called_once_with(self.root_path, selected_file=None)
+        self.open_live_source.assert_called_once_with(
+            self.root_path, selected_file=None, device=self.root.mount[1], inode=self.inode
+        )
         self.read.assert_called_once_with(self.root, self.request["path"], self.request["offset"])
         self.assertEqual([json.loads(line) for line in self.output.getvalue().splitlines()], [ready, result])
 
@@ -133,18 +134,37 @@ class FileWorkerStartupTests(unittest.TestCase):
 
 
 class FileWorkerLimitsTests(unittest.TestCase):
-    def test_every_platform_sets_a_fresh_cpu_budget_and_linux_sets_virtual_memory(self):
-        for platform in ("darwin", "linux"):
+    def test_linux_sets_fresh_cpu_and_address_space_budgets(self):
+        with patch.object(file_worker.sys, "platform", "linux"), patch.object(resource, "setrlimit") as set_limit:
+            file_worker.enforce_limits()
+
+        limits = dict(call.args for call in set_limit.call_args_list)
+        self.assertEqual(limits[resource.RLIMIT_CPU], (file_worker.CPU_SECONDS, file_worker.CPU_SECONDS))
+        self.assertEqual(limits[resource.RLIMIT_CORE], (0, 0))
+        self.assertEqual(limits[resource.RLIMIT_AS], (file_worker.MEMORY_BYTES, file_worker.MEMORY_BYTES))
+
+    def test_darwin_caps_new_mappings_before_serving_requests(self):
+        startup_size = 500 * 1024 ** 3
+        for previous, expected in (
+            ((resource.RLIM_INFINITY, resource.RLIM_INFINITY), startup_size + file_worker.MEMORY_BYTES),
+            ((startup_size + 4096, resource.RLIM_INFINITY), startup_size + 4096),
+            ((startup_size + 4096, startup_size + 4096), startup_size + 4096),
+        ):
             with (
-                self.subTest(platform=platform),
-                patch.object(file_worker.sys, "platform", platform),
+                self.subTest(previous=previous),
+                patch.object(file_worker.sys, "platform", "darwin"),
+                patch.object(resource, "getrlimit", return_value=previous),
+                patch.object(file_worker, "_darwin_virtual_size", return_value=startup_size),
                 patch.object(resource, "setrlimit") as set_limit,
             ):
                 file_worker.enforce_limits()
-            limits = dict(call.args for call in set_limit.call_args_list)
-            self.assertEqual(limits[resource.RLIMIT_CPU], (file_worker.CPU_SECONDS, file_worker.CPU_SECONDS))
-            self.assertEqual(limits[resource.RLIMIT_CORE], (0, 0))
-            if platform == "linux":
-                self.assertEqual(limits[resource.RLIMIT_AS], (file_worker.MEMORY_BYTES, file_worker.MEMORY_BYTES))
-            else:
-                self.assertNotIn(resource.RLIMIT_AS, limits)
+                set_limit.assert_any_call(resource.RLIMIT_AS, (expected, expected))
+
+    def test_darwin_refuses_to_continue_without_a_startup_memory_measurement(self):
+        with (
+            patch.object(file_worker.sys, "platform", "darwin"),
+            patch.object(file_worker, "_darwin_virtual_size", side_effect=RuntimeError("unavailable")),
+            patch.object(resource, "setrlimit"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                file_worker.enforce_limits()

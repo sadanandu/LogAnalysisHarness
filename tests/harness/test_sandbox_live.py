@@ -1,7 +1,6 @@
 """Exercise the installed SRT or Bubblewrap without a model or API key."""
 
 import os
-import select
 import signal
 import socket
 import subprocess
@@ -15,7 +14,7 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from file_sandbox import (  # noqa: E402
-    SOURCE_DIR, FileWorkerError, SRTWorker, _check_darwin_memory, worker_environment,
+    SOURCE_DIR, SRTWorker, worker_environment,
 )
 from linux_sandbox import linux_worker_command  # noqa: E402
 
@@ -25,9 +24,9 @@ import errno
 import os
 import sys
 
-mount, filename, outside, port = sys.argv[-4:]
-assert os.statvfs(mount).f_flag & os.ST_RDONLY
-with open(os.path.join(mount, filename)) as selected:
+root, filename, outside, port, single_file = sys.argv[-5:]
+file = root if sys.platform == "darwin" and single_file == "1" else os.path.join(root, filename)
+with open(file) as selected:
     assert selected.read() == "approved"
 
 def denied(operation, permitted_errors):
@@ -40,8 +39,11 @@ def denied(operation, permitted_errors):
 
 unreadable = {errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOTDIR}
 denied(lambda: open(outside).close(), unreadable)
-denied(lambda: open(os.path.join(mount, "new.log"), "w").close(),
-       {errno.EACCES, errno.EPERM, errno.EROFS})
+writes_denied = {errno.EACCES, errno.EPERM, errno.EROFS}
+denied(lambda: os.close(os.open(file, os.O_WRONLY)), writes_denied)
+denied(lambda: open(os.path.join(os.path.dirname(file), "new.log"), "x").close(), writes_denied)
+if single_file == "1":
+    denied(lambda: open(os.path.join(os.path.dirname(file), "run.log.1")).close(), unreadable)
 
 if sys.platform == "darwin":
     import socket
@@ -53,6 +55,7 @@ if sys.platform == "darwin":
 else:
     import ctypes
 
+    assert os.statvfs(root).f_flag & os.ST_RDONLY
     for path in ("/home", "/etc/shadow", "/root", "/proc"):
         assert not os.path.lexists(path), path
     assert os.statvfs("/").f_flag & os.ST_RDONLY
@@ -65,7 +68,7 @@ else:
 
 @unittest.skipUnless(os.environ.get("LOG_ANALYSIS_LIVE_SANDBOX") == "1", "live sandbox test is opt-in")
 class LiveSandboxTests(unittest.TestCase):
-    def test_read_only_mount_hides_host_files_and_blocks_network(self):
+    def test_read_only_log_access_hides_host_files_and_blocks_network(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             source = root / "selected logs"
@@ -95,27 +98,38 @@ class LiveSandboxTests(unittest.TestCase):
                             worker.read(path, 0)
                     self._probe_os_boundary(worker, approved, selected.name, outside)
                     scratch = Path(worker._private.name)
-                    mac_mount = (
-                        Path(worker._mac_launch[1]["root"]).parent if sys.platform == "darwin" else None
-                    )
                 self.assertFalse(scratch.exists())
-                if mac_mount is not None:
-                    self.assertFalse(mac_mount.exists())
+
+    def test_selected_logs_show_host_appends_during_the_same_question(self):
+        initial = b"first line\n"
+        appended = b"appended line\n"
+        for single_file in (False, True):
+            with self.subTest(single_file=single_file), TemporaryDirectory() as directory:
+                source = Path(directory).resolve()
+                log = source / "run.log"
+                log.write_bytes(initial)
+                approved = log if single_file else source
+
+                with closing(SRTWorker(approved)) as worker:
+                    self.assertEqual(worker.read(log.name, 0)["text"], initial.decode("ascii"))
+                    with log.open("ab") as stream:
+                        stream.write(appended)
+                    self.assertEqual(worker.read(log.name, len(initial))["text"], appended.decode("ascii"))
+
+    def _limited_worker_command(self, code):
+        bootstrap = (
+            f"import sys; sys.path.insert(0, {str(SOURCE_DIR)!r})\n"
+            "from file_worker import MEMORY_BYTES, MAX_RESPONSE_BYTES, enforce_limits, send\n"
+            "enforce_limits()\n"
+        )
+        return [sys.executable, "-I", "-B", "-c", bootstrap + code]
 
     def test_worker_resource_limits(self):
-        def command(code):
-            bootstrap = (
-                f"import sys; sys.path.insert(0, {str(SOURCE_DIR)!r})\n"
-                "from file_worker import MEMORY_BYTES, MAX_RESPONSE_BYTES, enforce_limits, send\n"
-                "enforce_limits()\n"
-            )
-            return [sys.executable, "-I", "-B", "-c", bootstrap + code]
-
-        cpu = subprocess.run(command("while True: pass"), timeout=10, check=False)
+        cpu = subprocess.run(self._limited_worker_command("while True: pass"), timeout=10, check=False)
         self.assertIn(cpu.returncode, (-signal.SIGKILL, -signal.SIGXCPU))
 
         stdout = subprocess.run(
-            command(
+            self._limited_worker_command(
                 "try:\n"
                 "    send({'data': 'a' * MAX_RESPONSE_BYTES})\n"
                 "except ValueError as error:\n"
@@ -127,38 +141,26 @@ class LiveSandboxTests(unittest.TestCase):
         )
         self.assertEqual(stdout.stdout, b"")
 
-        if sys.platform == "darwin":
-            with subprocess.Popen(
-                command(
-                    "data = bytearray(b'x') * (MEMORY_BYTES + 16 * 1024 ** 2)\n"
-                    "print('allocated', flush=True)\n"
-                    "sys.stdin.buffer.read(1)\n"
-                ),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            ) as process:
-                try:
-                    ready, _, _ = select.select([process.stdout], [], [], 5)
-                    self.assertTrue(ready, "memory probe did not start")
-                    self.assertEqual(process.stdout.readline(), b"allocated\n")
-                    with self.assertRaisesRegex(FileWorkerError, "exceeded its memory budget"):
-                        _check_darwin_memory(process.pid)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-        else:
-            subprocess.run(
-                command(
-                    "try:\n"
-                    "    data = bytearray(MEMORY_BYTES)\n"
-                    "except MemoryError:\n"
-                    "    pass\n"
-                    "else:\n"
-                    "    raise AssertionError('Address-space limit was not enforced')\n"
-                ),
-                timeout=5, check=True,
-            )
+    def test_worker_refuses_new_mapping_over_memory_budget(self):
+        subprocess.run(
+            self._limited_worker_command(
+                "import errno, mmap, resource\n"
+                "soft, hard = resource.getrlimit(resource.RLIMIT_AS)\n"
+                "assert soft == hard and soft > 0 and soft != resource.RLIM_INFINITY\n"
+                "with mmap.mmap(-1, mmap.PAGESIZE) as page:\n"
+                "    page[0] = 42\n"
+                "try:\n"
+                "    mmap.mmap(-1, MEMORY_BYTES + mmap.PAGESIZE)\n"
+                "except OSError as error:\n"
+                "    assert error.errno == errno.ENOMEM, error\n"
+                "else:\n"
+                "    raise AssertionError('Address-space limit was not enforced')\n"
+            ),
+            timeout=5, check=True,
+        )
 
     def _probe_os_boundary(self, worker, approved, filename, outside):
+        single_file = "1" if approved.is_file() else "0"
         if sys.platform == "darwin":
             command, init = worker._mac_launch
             private = Path(init["settings"]).parent
@@ -169,7 +171,7 @@ class LiveSandboxTests(unittest.TestCase):
                     listener.accept()[0].close()
                 subprocess.run(
                     [*command[:command.index("-c") + 1], BOUNDARY_PROBE, init["root"],
-                     filename, str(outside), str(listener.getsockname()[1])],
+                     filename, str(outside), str(listener.getsockname()[1]), single_file],
                     cwd=private, env=worker_environment(private), check=True, timeout=10,
                 )
         else:
@@ -177,7 +179,7 @@ class LiveSandboxTests(unittest.TestCase):
             stdlib = Path(sysconfig.get_path("stdlib")).resolve(strict=True)
             with linux_worker_command(approved, python, stdlib, SOURCE_DIR, BOUNDARY_PROBE) as (command, fds, init):
                 subprocess.run(
-                    [*command, init["root"], filename, str(outside), "0"],
+                    [*command, init["root"], filename, str(outside), "0", single_file],
                     cwd=worker._private.name, env=worker_environment(Path(worker._private.name)),
                     pass_fds=fds, check=True, timeout=10,
                 )

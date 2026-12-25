@@ -44,14 +44,17 @@ In "/path/to/restore logs", compare jobs/run.log with jobs/run.log.1.
 Read /path/to/restore-logs/run.log and identify the failed stage.
 ```
 
-On macOS, the first read in a question creates a private read-only image of
-the selected logs. The image is reused for that question and detached when it
-finishes. Allow temporary disk space for the image and its staging copy. The
-copy skips symlinks, special files, and nested mounts, and is capped at 1 GiB.
+On macOS, SRT grants read access to the selected live path and denies writes
+through the sandbox policy. The source stays on its existing mount, and a
+host append is visible on the next read. On Linux, the worker reads from a
+read-only bind mount. Both workers reject symlinks, special files, and reads
+across nested mounts.
+
 Each read gets a fresh sandboxed process with a one-second CPU limit, a
 five-second read timeout, and at most 256 KiB per worker response. Linux enforces
-a 128 MiB address-space limit. macOS monitors the worker's memory footprint
-and terminates it when it detects a breach of the 128 MiB budget.
+a 128 MiB address-space limit. On macOS, the kernel caps address-space growth
+at 128 MiB above the worker's startup size. The harness also monitors total
+physical footprint and terminates a worker when it detects usage above 128 MiB.
 
 Sessions are stored by launch directory. Each question chooses its own file
 scope, and the sandbox starts only when the model calls the file tool.
@@ -115,9 +118,10 @@ python3 -m unittest discover -s tests/harness
 ```
 
 Run the live sandbox tests on a machine with SRT or Bubblewrap configured.
-They use synthetic logs to verify read-only mounts, blocked host access and
-networking, and the CPU, memory, and output limits. The macOS containment test
-attaches a temporary disk image and binds a local loopback listener.
+They use synthetic logs to verify live appends, read-only access, blocked
+host access and networking, and CPU, memory, and output limits. The macOS
+containment test binds a local loopback listener. CI runs the macOS live
+suite on pull requests and on pushes to its configured branches.
 
 ```sh
 LOG_ANALYSIS_LIVE_SANDBOX=1 python3 -m unittest discover -s tests/harness -p test_sandbox_live.py
@@ -133,8 +137,8 @@ LOG_ANALYSIS_LIVE_SANDBOX=1 python3 -m unittest discover -s tests/harness -p tes
   offsets to read pages of up to 30 KiB.
 - [`src/tool_dispatch.py`](src/tool_dispatch.py) validates and dispatches tool
   calls with a shared per-turn budget.
-- [`src/file_sandbox.py`](src/file_sandbox.py) launches the file worker, manages
-  the mount for the current question, and bounds worker output. The CLI, model
+- [`src/file_sandbox.py`](src/file_sandbox.py) launches the file worker, scopes
+  access to the current question, and bounds worker output. The CLI, model
   calls, and session storage run in the host process.
 - [`src/session_store.py`](src/session_store.py) stores the session's history in jsonl format, so you can resume from last stage. 
 
