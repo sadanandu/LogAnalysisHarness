@@ -9,6 +9,7 @@ import sys
 import sysconfig
 from contextlib import suppress
 from pathlib import Path
+from shutil import which
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Optional
@@ -48,9 +49,13 @@ def _trusted_path(path: Path, root: Path) -> Path:
         raise FileWorkerError("Use an absolute path for the trusted SRT installation.")
     try:
         resolved = path.resolve(strict=True)
+        root_info = root.stat()
+        candidates = {path, resolved, *path.parents, *resolved.parents}
+        # Case-insensitive filesystems can resolve different spellings to the same directory.
+        inside_root = any(os.path.samestat(candidate.stat(), root_info) for candidate in candidates)
     except (OSError, RuntimeError):
-        raise FileWorkerError("Could not resolve the trusted SRT or Python runtime path.") from None
-    if path.is_relative_to(root) or resolved.is_relative_to(root) or root.is_relative_to(resolved):
+        raise FileWorkerError("Could not resolve the trusted runtime path.") from None
+    if inside_root or root.is_relative_to(resolved):
         raise FileWorkerError("The sandbox runtime and approved log directory must be separate.")
     return resolved
 
@@ -133,6 +138,13 @@ class SRTWorker:
                 mount, inode = root.mount, root.inode
 
             runtime = find_srt(self.root)
+            node_path = which("node", path=TRUSTED_PATH)
+            if node_path is None:
+                raise FileWorkerError(
+                    "Install Node.js 22.12.0 or later in a standard macOS or Homebrew executable directory."
+                )
+            node = _trusted_path(Path(node_path), self.root)
+            launcher = [str(node), str(runtime)]
             python = _trusted_path(Path(sys.executable), self.root)
             stdlib = _trusted_path(Path(sysconfig.get_path("stdlib")), self.root)
             _trusted_path(SOURCE_DIR, self.root)
@@ -144,7 +156,7 @@ class SRTWorker:
             settings.write_text(json.dumps(sandbox_settings(self.root, python, stdlib)), encoding="utf-8")
 
             version = subprocess.run(
-                [str(runtime), "--version"], cwd=private, env=env,
+                [*launcher, "--version"], cwd=private, env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 shell=False, close_fds=True, timeout=START_TIMEOUT, check=True,
             )
@@ -152,7 +164,7 @@ class SRTWorker:
                 raise FileWorkerError(f"Sandboxed file tools require SRT version {SRT_VERSION}.")
 
             self._process = subprocess.Popen(
-                [str(runtime), "--settings", str(settings), "--", str(python),
+                [*launcher, "--settings", str(settings), "--", str(python),
                  "-I", "-S", "-B", "-c", WORKER_CODE, str(SOURCE_DIR)],
                 cwd=private, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, shell=False, close_fds=True, start_new_session=True,

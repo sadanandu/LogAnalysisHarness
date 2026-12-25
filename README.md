@@ -16,10 +16,10 @@ python3 -m pip install -r requirements.txt
 
 ### Analyze a log file
 
-File tools currently require macOS and Anthropic Sandbox Runtime (SRT) 0.0.84.
-Install the runtime in a trusted location outside the log directory. The worker
-looks for Node.js in the standard macOS and Homebrew executable directories.
-Install the package with npm.
+File tools currently require macOS, Node.js 22.12.0 or later, and Anthropic Sandbox
+Runtime (SRT) 0.0.84. Install Node.js in a standard macOS or Homebrew executable
+directory and install the SRT npm package in a trusted location outside the log
+directory. The harness checks both executable paths before starting SRT.
 
 ```sh
 npm install --prefix "$HOME/.local/log-analysis-srt" @anthropic-ai/sandbox-runtime@0.0.84
