@@ -82,6 +82,11 @@ def sandbox_settings(root: Path, python: Path, stdlib: Path) -> dict:
     constants = ("/bin/bash", "/usr/bin/env", "/dev/null", "/dev/urandom")
     read_paths = [root, python, stdlib, SOURCE_DIR / "file_worker.py", SOURCE_DIR / "tools.py"]
     read_paths.extend(Path(path) for path in constants)
+    # Framework builds link the interpreter against a binary beside lib/, outside stdlib.
+    version = stdlib.parent.parent
+    framework = version.parent.parent
+    if framework.suffix == ".framework" and version.parent.name == "Versions" and python.is_relative_to(version):
+        read_paths.append(version / framework.stem)
     return {
         "network": {
             "allowedDomains": [],

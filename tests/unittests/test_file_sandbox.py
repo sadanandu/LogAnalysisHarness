@@ -176,6 +176,18 @@ class SandboxWorkerTests(unittest.TestCase):
         self.assertFalse(config["enableWeakerNestedSandbox"])
         self.assertFalse(config["enableWeakerNetworkIsolation"])
 
+    def test_settings_allow_the_python_framework_binary(self):
+        framework = Path("/Library/Frameworks/Python.framework")
+        version = framework / "Versions" / "3.13"
+        python = version / "bin" / "python3.13"
+        stdlib = version / "lib" / "python3.13"
+
+        config = sandbox_settings(self.root, python, stdlib)
+        reads = config["filesystem"]["allowRead"]
+        self.assertIn({"path": str(version / "Python"), "literal": True}, reads)
+        self.assertNotIn(str(framework), [entry["path"] for entry in reads])
+        self.assertNotIn(str(version), [entry["path"] for entry in reads])
+
     def test_worker_environment_does_not_export_credentials_or_shell_overrides(self):
         with patch.dict(os.environ, {
             "OPENAI_API_KEY": "test", "ANTHROPIC_AUTH_TOKEN": "test", "PHOENIX_API_KEY": "test",

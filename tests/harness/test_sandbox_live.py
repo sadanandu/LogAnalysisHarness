@@ -84,21 +84,22 @@ class LiveSandboxTests(unittest.TestCase):
             self.assertFalse(os.statvfs(source).f_flag & os.ST_RDONLY)
 
             for approved in (source, selected):
-                with self.subTest(approved=approved), closing(SRTWorker(approved)) as worker:
-                    self.assertEqual(worker.read(selected.name, 0)["text"], "approved")
-                    self.assertIsNone(worker._process)
-                    self.assertEqual(worker.read(selected.name, 1)["text"], "pproved")
-                    paths = ["alias.log", "alias-dir/" + selected.name, "pipe.log", "../outside.log", str(outside)]
-                    if approved == source:
-                        self.assertEqual(worker.read("run.log.1", 0)["text"], "rotated")
-                    else:
-                        paths.append("run.log.1")
-                    for path in paths:
-                        with self.subTest(path=path), self.assertRaises(ValueError):
-                            worker.read(path, 0)
-                    self._probe_os_boundary(worker, approved, selected.name, outside)
-                    scratch = Path(worker._private.name)
-                self.assertFalse(scratch.exists())
+                with self.subTest(approved=approved):
+                    with closing(SRTWorker(approved)) as worker:
+                        self.assertEqual(worker.read(selected.name, 0)["text"], "approved")
+                        self.assertIsNone(worker._process)
+                        self.assertEqual(worker.read(selected.name, 1)["text"], "pproved")
+                        paths = ["alias.log", "alias-dir/" + selected.name, "pipe.log", "../outside.log", str(outside)]
+                        if approved == source:
+                            self.assertEqual(worker.read("run.log.1", 0)["text"], "rotated")
+                        else:
+                            paths.append("run.log.1")
+                        for path in paths:
+                            with self.subTest(path=path), self.assertRaises(ValueError):
+                                worker.read(path, 0)
+                        self._probe_os_boundary(worker, approved, selected.name, outside)
+                        scratch = Path(worker._private.name)
+                    self.assertFalse(scratch.exists())
 
     def test_selected_logs_show_host_appends_during_the_same_question(self):
         initial = b"first line\n"
