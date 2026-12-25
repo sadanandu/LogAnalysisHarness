@@ -47,7 +47,7 @@ def openai_response(output, *, text=None):
     return events
 
 
-def play(client, script):
+def play(client, script, **turn_options):
     """Run a provider script and record stable copies of its outgoing requests."""
     requests = []
     replies = iter(script)
@@ -58,7 +58,7 @@ def play(client, script):
         return nullcontext(next(replies))
 
     client.client = Obj(messages=Obj(stream=stream), responses=Obj(create=stream))
-    return list(client.stream_answer(MESSAGES)), requests
+    return list(client.stream_answer(MESSAGES, **turn_options)), requests
 
 
 class HarnessTests(unittest.TestCase):
@@ -117,6 +117,22 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(events, ["Maximum tokens reached.\n", TokenUsage(2, 3, 5)])
         self.assertEqual(len(requests), 1)
         worker.assert_not_called()
+
+    def test_turn_callback_overrides_default_for_both_providers(self):
+        call = Obj(type="function_call", name="read", arguments='{"path":"run.log"}', call_id="call_1")
+        for provider, request, final in (
+            (ClaudeClient, call_read("run.log", 0), say("Done.")),
+            (OpenAIClient, openai_response([call]), openai_response([], text="Done.")),
+        ):
+            with self.subTest(provider=provider):
+                default = Mock(return_value=READ_RESPONSE)
+                selected = Mock(return_value=READ_RESPONSE)
+                client = provider("fake-key", read_file=default)
+                play(client, [request, final], read_file=selected)
+                selected.assert_called_once_with("run.log", 0)
+                default.assert_not_called()
+                play(client, [request, final])
+                default.assert_called_once_with("run.log", 0)
 
     def test_both_providers_can_answer_after_using_the_tool_budget(self):
         call = Obj(type="function_call", name="read", arguments='{"path":"run.log"}', call_id="call_1")

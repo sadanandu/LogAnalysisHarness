@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -15,9 +16,11 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from file_sandbox import (  # noqa: E402
+    MEMORY_BYTES,
     MAX_RESPONSE_BYTES,
     SRTWorker,
     FileWorkerError,
+    _check_darwin_memory,
     sandbox_settings,
     worker_environment,
 )
@@ -37,10 +40,49 @@ class SandboxWorkerTests(unittest.TestCase):
         self.assertIsNone(self.worker._process)
         self.assertIsNone(self.worker._private)
 
+    def test_linux_launcher_passes_pinned_source_and_seccomp_descriptors(self):
+        command = ["/usr/bin/bwrap", "--unshare-net"]
+        init = {"op": "open", "backend": "linux", "root": "/logs"}
+        active = False
+
+        @contextmanager
+        def command_context(source, *_runtime):
+            nonlocal active
+            self.assertEqual(source, self.root)
+            active = True
+            try:
+                yield command, (20, 21), init
+            finally:
+                active = False
+
+        def launch(argv, **kwargs):
+            self.assertTrue(active)
+            self.assertEqual(argv, command)
+            self.assertTrue(kwargs["close_fds"])
+            self.assertEqual(kwargs["pass_fds"], (20, 21))
+            self.assertFalse(kwargs["shell"])
+            self.assertNotEqual(Path(kwargs["cwd"]), self.root)
+            return Mock()
+
+        with (
+            patch("file_sandbox.sys.platform", "linux"),
+            patch("linux_sandbox.linux_worker_command", side_effect=command_context),
+            patch("file_sandbox.subprocess.Popen", side_effect=launch) as popen,
+            patch("file_sandbox.os.set_blocking"),
+            patch.object(self.worker, "_exchange", return_value={"ready": True, "pid": 2}) as exchange,
+        ):
+            self.worker._start()
+            self.worker._stop()
+        popen.assert_called_once()
+        self.assertFalse(active)
+        self.assertEqual(exchange.call_args.args[0], init)
+        self.assertIsNone(self.worker._process)
+
     def test_writable_root_mounts_one_read_only_snapshot_for_all_reads(self):
         (self.root / "subdir").mkdir()
         (self.root / "subdir" / "run.log").write_text("restore complete")
         os.mkfifo(self.root / "pipe")
+        (self.root / ".api_key").write_text("test")
         with tempfile.TemporaryDirectory() as outside:
             (Path(outside) / "outside.log").write_text("outside the approved root")
             (self.root / "link.log").symlink_to(Path(outside) / "outside.log")
@@ -54,6 +96,18 @@ class SandboxWorkerTests(unittest.TestCase):
         self.worker = SRTWorker(source)
         self.addCleanup(self.worker.close)
         self._check_owned_image(read_path=source.name)
+
+    def test_snapshot_uses_separate_temp_directory_when_input_contains_default(self):
+        (self.root / "run.log").write_text("restore complete")
+        with tempfile.TemporaryDirectory() as folder:
+            alternative = Path(folder).resolve()
+            with (
+                patch("log_mount.MOUNT_PARENT", self.root),
+                patch("log_mount.gettempdir", return_value=str(alternative)),
+                patch("log_mount.mkdtemp", wraps=tempfile.mkdtemp) as create_workspace,
+            ):
+                self._check_owned_image(read_path="run.log")
+            create_workspace.assert_called_once_with(prefix="harness-logs-", dir=alternative)
 
     def test_snapshot_skips_a_nested_filesystem(self):
         nested = self.root / "nested"
@@ -78,6 +132,31 @@ class SandboxWorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as snapshot:
             with self.assertRaisesRegex(ValueError, "regular log file"):
                 _copy_logs(source, Path(snapshot))
+
+    def test_snapshot_rejects_symlinks_in_source_components(self):
+        (self.root / "run.log").touch()
+        (self.root.parent / "alias").symlink_to(self.root)
+        with tempfile.TemporaryDirectory() as snapshot:
+            with self.assertRaises(OSError):
+                _copy_logs(self.root.parent / "alias" / "run.log", Path(snapshot))
+
+    def test_snapshot_applies_file_byte_limit_before_copying(self):
+        source = self.root / "run.log"
+        source.write_text("1234")
+        with tempfile.TemporaryDirectory() as snapshot, patch("log_mount.SNAPSHOT_BYTES", 3):
+            with self.assertRaisesRegex(ValueError, "byte limit"):
+                _copy_logs(source, Path(snapshot))
+            self.assertFalse((Path(snapshot) / source.name).exists())
+
+    def test_snapshot_applies_entry_and_time_limits(self):
+        (self.root / "first.log").touch()
+        (self.root / "second.log").touch()
+        with tempfile.TemporaryDirectory() as snapshot, patch("log_mount.SNAPSHOT_ENTRIES", 1):
+            with self.assertRaisesRegex(ValueError, "entry limit"):
+                _copy_logs(self.root, Path(snapshot))
+        with tempfile.TemporaryDirectory() as snapshot, patch("log_mount.monotonic", side_effect=[0, 31]):
+            with self.assertRaisesRegex(ValueError, "time limit"):
+                _copy_logs(self.root, Path(snapshot))
 
     def _check_owned_image(self, *, read_path="subdir/run.log", invalid_mount=False,
                            attach_fails=False, detach_fails=False):
@@ -112,7 +191,7 @@ class SandboxWorkerTests(unittest.TestCase):
             self.assertEqual(verb, "detach")
             self.assertEqual(command[-1], str(mounted))
             if not invalid_mount and not attach_fails:
-                popen.return_value.wait.assert_called_once()
+                self.assertEqual(popen.return_value.wait.call_count, 2)
             detached.append(mounted)
             if detach_fails:
                 raise subprocess.CalledProcessError(1, command)
@@ -127,6 +206,7 @@ class SandboxWorkerTests(unittest.TestCase):
 
         node = self.root.parent / "node"
         node.touch(mode=0o700)
+        ready = {"ready": True, "pid": 123}
         with (
             patch("file_sandbox.sys.platform", "darwin"),
             patch("file_sandbox.open_log_root", side_effect=log_root),
@@ -136,9 +216,12 @@ class SandboxWorkerTests(unittest.TestCase):
             patch("file_sandbox.os.path.ismount", side_effect=lambda path: Path(path) == mounted),
             patch("file_sandbox.subprocess.Popen") as popen,
             patch("file_sandbox.os.set_blocking"),
-            patch("file_sandbox.os.killpg"),
-            patch.object(self.worker, "_exchange", side_effect=[{"ready": True}, expected_page, expected_page]) as exchange,
+            patch("file_sandbox.os.killpg") as killpg,
+            patch("file_sandbox.os.getpgid") as getpgid,
+            patch("file_sandbox._check_darwin_memory"),
+            patch.object(self.worker, "_exchange", side_effect=[ready, expected_page, ready, expected_page]) as exchange,
         ):
+            getpgid.return_value = popen.return_value.pid
             if invalid_mount or attach_fails:
                 error = "read-only mount" if invalid_mount else "attach the read-only log image"
                 with self.assertRaisesRegex(FileWorkerError, error):
@@ -152,13 +235,16 @@ class SandboxWorkerTests(unittest.TestCase):
                 self.assertEqual(opened["root"], str(mounted))
                 self.assertEqual(opened["mount"], (1, 2))
                 self.assertEqual(opened["inode"], 3)
+                self.assertEqual(opened["selected_file"], self.worker.source.name if self.worker.source.is_file() else None)
                 settings = json.loads(Path(opened["settings"]).read_text())
                 allowed = settings["filesystem"]["allowRead"]
                 self.assertIn({"path": str(mounted), "literal": True}, allowed)
                 self.assertNotIn({"path": str(self.root), "literal": True}, allowed)
                 self.assertNotIn({"path": str(self.worker.source), "literal": True}, allowed)
-                self.assertEqual(popen.call_count, 1)
+                self.assertEqual(popen.call_count, 2)
+                self.assertIsNone(self.worker._process)
                 self.assertEqual(detached, [])
+                killpg.assert_not_called()
             self.worker.close()
         self.assertEqual(len(detached), 1)
         self.assertIsNotNone(workspace)
@@ -268,7 +354,7 @@ class SandboxWorkerTests(unittest.TestCase):
 
         with (
             patch("file_sandbox.sys.platform", "darwin"),
-            patch("file_sandbox.read_only_log_path", return_value=nullcontext(mounted)),
+            patch("file_sandbox.read_only_log_path", return_value=nullcontext((mounted, None))),
             patch("file_sandbox.open_log_root", return_value=nullcontext(mount)),
             patch("file_sandbox.TRUSTED_PATH", str(trusted)),
             patch("file_sandbox.find_srt", return_value=runtime),
@@ -277,8 +363,11 @@ class SandboxWorkerTests(unittest.TestCase):
             patch("file_sandbox.subprocess.Popen") as popen,
             patch("file_sandbox.os.set_blocking"),
             patch("file_sandbox.os.killpg"),
-            patch.object(self.worker, "_exchange", return_value={"ready": True}),
+            patch("file_sandbox.os.getpgid") as getpgid,
+            patch("file_sandbox._check_darwin_memory"),
+            patch.object(self.worker, "_exchange", return_value={"ready": True, "pid": 123}),
         ):
+            getpgid.return_value = popen.return_value.pid
             try:
                 self.worker._start()
             finally:
@@ -292,13 +381,18 @@ class SandboxWorkerTests(unittest.TestCase):
         self.worker._private = Mock()
         process = self.worker._process
         private = self.worker._private
-        with patch.object(self.worker, "_exchange", side_effect=TimeoutError), patch("file_sandbox.os.killpg"):
+        with (
+            patch.object(self.worker, "_start"),
+            patch.object(self.worker, "_exchange", side_effect=TimeoutError),
+            patch("file_sandbox.os.killpg") as killpg,
+        ):
             with self.assertRaisesRegex(FileWorkerError, "timed out"):
                 self.worker.read("run.log", 0)
         self.assertIsNone(self.worker._process)
         self.assertIsNone(self.worker._private)
         process.stdin.close.assert_called_once_with()
         process.stdout.close.assert_called_once_with()
+        killpg.assert_called_once_with(process.pid, signal.SIGKILL)
         private.cleanup.assert_called_once_with()
 
     def test_cleanup_does_not_replace_a_worker_error_if_signal_is_denied(self):
@@ -307,8 +401,9 @@ class SandboxWorkerTests(unittest.TestCase):
         process = self.worker._process
         private = self.worker._private
         process.wait.side_effect = subprocess.TimeoutExpired("worker", 0.5)
-        process.send_signal.side_effect = PermissionError
+        process.kill.side_effect = PermissionError
         with (
+            patch.object(self.worker, "_start"),
             patch.object(self.worker, "_exchange", side_effect=FileWorkerError("original error")),
             patch("file_sandbox.os.killpg", side_effect=PermissionError),
         ):
@@ -318,13 +413,30 @@ class SandboxWorkerTests(unittest.TestCase):
         process.stdout.close.assert_called_once_with()
         private.cleanup.assert_called_once_with()
 
-    def test_normal_file_error_keeps_the_worker_available(self):
+    def test_normal_file_error_stops_process_but_keeps_mount_available(self):
         self.worker._process = Mock()
-        self.addCleanup(setattr, self.worker, "_process", None)
-        with patch.object(self.worker, "_exchange", return_value={"error": "File not found."}):
+        self.worker._private = Mock()
+        with (
+            patch.object(self.worker, "_start"),
+            patch.object(self.worker, "_exchange", return_value={"error": "File not found."}),
+            patch("file_sandbox.os.killpg"),
+        ):
             with self.assertRaisesRegex(ValueError, "File not found"):
                 self.worker.read("one.log", 0)
-            self.assertIsNotNone(self.worker._process)
+            self.assertIsNone(self.worker._process)
+            self.worker._private.cleanup.assert_not_called()
+
+    def test_macos_memory_monitor_checks_worker_footprint_and_fails_closed(self):
+        def measure(_pid, _layout, pointer):
+            pointer._obj.footprint = MEMORY_BYTES + 1
+            return 0
+
+        with patch("file_sandbox._proc_pid_rusage", return_value=measure):
+            with self.assertRaisesRegex(FileWorkerError, "exceeded its memory budget"):
+                _check_darwin_memory(123)
+        with patch("file_sandbox._proc_pid_rusage", return_value=Mock(return_value=-1)):
+            with self.assertRaisesRegex(FileWorkerError, "Could not check"):
+                _check_darwin_memory(123)
 
     def test_protocol_refuses_malformed_or_oversized_output(self):
         self.worker._process = Mock()

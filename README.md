@@ -8,7 +8,7 @@ It also acts as ageneral purpose chat assistant based on terminal.
 
 ## Run the CLI
 
-From the repository root, use Python 3.9 or later to install the SDKs.
+From the repository root, use Python 3.10 or later to install the SDKs.
 
 ```sh
 python3 -m pip install -r requirements.txt
@@ -16,36 +16,45 @@ python3 -m pip install -r requirements.txt
 
 ### Analyze a log file or directory
 
-File tools currently require macOS, Node.js 22.12.0 or later, and Anthropic Sandbox
-Runtime (SRT) 0.0.84. Install Node.js in a standard macOS or Homebrew executable
-directory and install the SRT npm package in a trusted location outside the log
-directory. The harness checks both executable paths before starting SRT.
+On macOS, file reads use Anthropic Sandbox Runtime (SRT) 0.0.84. Install Node.js
+22.12.0 or later in a standard macOS or Homebrew executable directory. Install
+SRT in a trusted location outside the log directory.
 
 ```sh
 npm install --prefix "$HOME/.local/log-analysis-srt" @anthropic-ai/sandbox-runtime@0.0.84
 export LOG_ANALYSIS_SRT="$HOME/.local/log-analysis-srt/node_modules/.bin/srt"
 ```
 
-Pass a regular log file or a directory to `--logs`. The current directory is
-used when `--logs` is omitted.
+On x86-64 or ARM64 Linux, file reads use Bubblewrap 0.10 or later with user
+namespaces enabled. The worker starts from an empty read-only root, mounts the
+selected logs at `/logs`, and has no host network access. It loads the required
+Python runtime files separately. It requires `ldd` and a kernel with `statx`
+mount ID support.
+
+Launch the agent from any directory and enter the absolute log path in your
+question. Quote paths that contain spaces or punctuation. You can select one
+file or directory per question. Relative paths use the launch directory.
 
 ```sh
-python3 src/agent.py --logs "/path/to/restore-logs"
-python3 src/agent.py --logs "/path/to/restore-logs/run.log"
+python3 /path/to/LogAnalysisHarness/src/agent.py
 ```
 
-On the first file read, the SRT worker launcher creates and attaches a private
-read-only disk image. It includes only the selected file or regular files
-under the selected directory. It skips symlinks, special files, and nested
-mounts. Use paths relative to the selected directory, such as `jobs/run.log`,
-or the selected file's basename, such as `run.log`.
+```text
+In "/path/to/restore logs", compare jobs/run.log with jobs/run.log.1.
+Read /path/to/restore-logs/run.log and identify the failed stage.
+```
 
-The image needs temporary disk space for a copy of the input. File reads share
-that copy until the worker closes and detaches the image. Start a new session
-to pick up changes to the source logs. The resolved input path identifies the
-conversation. General chat starts without mounting anything.
+On macOS, the first read in a question creates a private read-only image of
+the selected logs. The image is reused for that question and detached when it
+finishes. Allow temporary disk space for the image and its staging copy. The
+copy skips symlinks, special files, and nested mounts, and is capped at 1 GiB.
+Each read gets a fresh sandboxed process with a one-second CPU limit, a
+five-second read timeout, and at most 256 KiB per worker response. Linux enforces
+a 128 MiB address-space limit. macOS monitors the worker's memory footprint
+and terminates it when it detects a breach of the 128 MiB budget.
 
-Automatic file and directory mounts were verified on macOS 27.2.1 with SRT 0.0.84.
+Sessions are stored by launch directory. Each question chooses its own file
+scope, and the sandbox starts only when the model calls the file tool.
 
 On the first launch, select `claude` or `openai` and enter the API key.
 
@@ -95,6 +104,25 @@ import it when prompted. The CLI saves the provider, model, and key in the
 owner-only `~/.log-analysis-harness/config.json` file and reuses them on later
 launches. Add `--configure` to your launch command to change the provider or key.
 
+## Sandbox tests
+
+Run the deterministic regression tests without a sandbox installation or API
+key.
+
+```sh
+python3 -m unittest discover -s tests/unittests
+python3 -m unittest discover -s tests/harness
+```
+
+Run the live sandbox tests on a machine with SRT or Bubblewrap configured.
+They use synthetic logs to verify read-only mounts, blocked host access and
+networking, and the CPU, memory, and output limits. The macOS containment test
+attaches a temporary disk image and binds a local loopback listener.
+
+```sh
+LOG_ANALYSIS_LIVE_SANDBOX=1 python3 -m unittest discover -s tests/harness -p test_sandbox_live.py
+```
+
 ## Code layout
 
 - [`src/agent.py`](src/agent.py) runs the conversation loop, handles terminal
@@ -105,9 +133,9 @@ launches. Add `--configure` to your launch command to change the provider or key
   offsets to read pages of up to 30 KiB.
 - [`src/tool_dispatch.py`](src/tool_dispatch.py) validates and dispatches tool
   calls with a shared per-turn budget.
-- [`src/file_sandbox.py`](src/file_sandbox.py) runs the file worker under SRT.
-  It owns the read-only log mount. The CLI, model calls, and session storage
-  run in the host process.
+- [`src/file_sandbox.py`](src/file_sandbox.py) launches the file worker, manages
+  the mount for the current question, and bounds worker output. The CLI, model
+  calls, and session storage run in the host process.
 - [`src/session_store.py`](src/session_store.py) stores the session's history in jsonl format, so you can resume from last stage. 
 
 The loop is kept explicit so you can follow each request, response, and exit
@@ -135,6 +163,3 @@ put inside Claude client, this needs to be seprated out.
 6. Whats in store for future?
 -> I plan to add a skills support , where in user will give log domain specific details in the skill file , this will help 
 to analyze logs in much better way and make this harness customizable. 
- 
-
- 

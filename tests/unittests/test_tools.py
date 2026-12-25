@@ -10,7 +10,46 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from tools import open_log_root, read  # noqa: E402
+from tools import open_log_root, open_log_source, read  # noqa: E402
+
+
+class SourcePathTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.log = self.directory / "run.log"
+        self.log.write_text("approved")
+
+    def test_source_opens_actual_file_and_directory_descriptors(self):
+        with open_log_source(self.log) as (fd, info):
+            self.assertEqual(os.read(fd, 8), b"approved")
+            self.assertTrue(os.path.samestat(info, self.log.stat()))
+        with open_log_source(self.directory) as (fd, info):
+            self.assertTrue(os.path.samestat(info, self.directory.stat()))
+            self.assertIn(self.log.name, os.listdir(fd))
+
+    def test_source_does_not_follow_links_or_open_fifos(self):
+        alias_file = self.directory / "alias.log"
+        alias_file.symlink_to(self.log)
+        alias_directory = self.directory / "alias-dir"
+        alias_directory.symlink_to(self.directory)
+        pipe = self.directory / "pipe.log"
+        os.mkfifo(pipe)
+
+        for source in (alias_file, alias_directory, alias_directory / self.log.name, pipe):
+            with self.subTest(source=source), self.assertRaises((OSError, ValueError)):
+                with open_log_source(source):
+                    self.fail("Opened a symlink or a FIFO as the host log input")
+
+    def test_source_checks_path_syntax_and_protected_roots_before_opening(self):
+        for source in (Path("/"), Path("/etc/shadow"), Path("/home"), Path("/Users"), Path.home(),
+                       Path("/proc/1/status"), Path("relative.log"), self.directory / ".api_key",
+                       self.directory / "unused" / ".." / self.log.name):
+            with self.subTest(source=source), patch("tools.os.open") as open_path:
+                with self.assertRaises(ValueError), open_log_source(source):
+                    self.fail("Opened a protected or invalid host log path")
+                open_path.assert_not_called()
 
 
 class FileToolTests(unittest.TestCase):
@@ -112,6 +151,11 @@ class FileToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "regular file"):
             self.read()
 
+    def test_legacy_credential_name_is_reserved(self):
+        (self.directory / ".api_key").write_text("credential fixture")
+        with self.assertRaisesRegex(ValueError, "reserved harness name"):
+            self.read(".api_key")
+
     def test_open_uses_relative_read_only_nonblocking_no_follow_flags(self):
         self.log.write_text("log")
         with patch("tools.os.open", wraps=os.open) as open_file:
@@ -143,3 +187,24 @@ class FileToolTests(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(ValueError, "mount boundary"):
                     self.read("nested/run.log")
+
+    def test_linux_rejects_nested_bind_even_when_fs_and_device_match(self):
+        self.log.write_text("different mount")
+        with patch("tools.sys.platform", "linux"), patch("tools._linux_mount_id", side_effect=[10, 10, 11]):
+            with self.assertRaisesRegex(ValueError, "mount boundary"):
+                self.read()
+
+    def test_single_file_mount_allows_only_the_bound_leaf(self):
+        self.log.write_text("selected")
+        (self.directory / "sibling.log").write_text("outside scope")
+        self.mount_flags.side_effect = lambda fd: SimpleNamespace(
+            f_flag=os.ST_RDONLY, f_fsid=10 if os.path.samestat(os.fstat(fd), self.directory.stat()) else 11
+        )
+        with (
+            patch("tools.sys.platform", "linux"),
+            patch("tools._linux_mount_id", side_effect=[10, 10, 11]),
+            open_log_root(self.directory, selected_file="run.log") as root,
+        ):
+            self.assertEqual(read(root, "./run.log")["text"], "selected")
+            with self.assertRaises(FileNotFoundError):
+                read(root, "sibling.log")

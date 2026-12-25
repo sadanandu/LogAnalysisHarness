@@ -9,61 +9,92 @@ import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import gettempdir, mkdtemp
+from time import monotonic
 
 from phoenix_tracer import trace_span
+from tools import PRIVATE_NAMES, open_log_source
 
 
 MOUNT_PARENT = Path("/private/tmp")
 HDIUTIL = "/usr/bin/hdiutil"
 SKIP_SOURCE_ERRORS = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM)
+SNAPSHOT_BYTES = 1024 ** 3
+SNAPSHOT_ENTRIES = 100_000
+SNAPSHOT_DEPTH = 64
+SNAPSHOT_SECONDS = 30.0
 
 
-def _copy_file(directory_fd: int, name: str, target: Path, mount: tuple[int, int]) -> bool:
-    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or info.st_dev != mount[0]:
-        return False
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
-    with os.fdopen(fd, "rb") as log:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or (info.st_dev, os.fstatvfs(fd).f_fsid) != mount:
-            return False
+def _copy_logs(source: Path, snapshot: Path) -> str | None:
+    """Stage a bounded snapshot of regular files without following links or mounts."""
+    deadline = monotonic() + SNAPSHOT_SECONDS
+    bytes_left = SNAPSHOT_BYTES
+    entries_left = SNAPSHOT_ENTRIES
+
+    def check_deadline() -> None:
+        if monotonic() >= deadline:
+            raise ValueError("The log snapshot exceeded its preparation time limit.")
+
+    def copy_file(fd: int, size: int, target: Path) -> None:
+        nonlocal bytes_left
+        if size > bytes_left:
+            raise ValueError("The log snapshot exceeds its byte limit. Select a smaller directory or file.")
+        bytes_left -= size
         with target.open("xb") as copy:
-            remaining = info.st_size
-            while remaining and (block := log.read(min(remaining, 1024 * 1024))):
+            while size:
+                check_deadline()
+                block = os.read(fd, min(size, 1024 * 1024))
+                if not block:
+                    break
                 copy.write(block)
-                remaining -= len(block)
-    return True
+                size -= len(block)
 
-
-def _copy_logs(source: Path, snapshot: Path) -> None:
-    """Copy regular files from the selected input without following links or mounts."""
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    is_directory = stat.S_ISDIR(source.lstat().st_mode)
-    root_fd = os.open(source if is_directory else source.parent, directory_flags)
-    try:
-        mount = os.fstat(root_fd).st_dev, os.fstatvfs(root_fd).f_fsid
-        if not is_directory:
-            if not _copy_file(root_fd, source.name, snapshot / source.name, mount):
-                raise ValueError("Select a regular log file or a log directory.")
-            return
-
-        for relative, dirs, files, directory_fd in os.fwalk(".", dir_fd=root_fd):
-            opened_mount = os.fstat(directory_fd).st_dev, os.fstatvfs(directory_fd).f_fsid
-            if opened_mount != mount:
-                dirs.clear()
-                continue
-            target = snapshot / relative
-            if relative != ".":
-                target.mkdir(mode=0o700)
-            for name in files:
+    def copy_directory(directory_fd: int, target: Path, mount: tuple[int, int], depth: int) -> None:
+        nonlocal entries_left
+        if depth >= SNAPSHOT_DEPTH:
+            raise ValueError("The log snapshot exceeds its directory depth limit.")
+        with os.scandir(directory_fd) as entries:
+            for entry in entries:
+                check_deadline()
+                entries_left -= 1
+                if entries_left < 0:
+                    raise ValueError("The log snapshot exceeds its directory entry limit.")
+                if entry.name.casefold() in PRIVATE_NAMES:
+                    continue
                 try:
-                    _copy_file(directory_fd, name, target / name, mount)
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        type_check, flags = stat.S_ISDIR, os.O_DIRECTORY
+                    elif stat.S_ISREG(info.st_mode):
+                        type_check, flags = stat.S_ISREG, os.O_NONBLOCK
+                    else:
+                        continue
+                    if info.st_dev != mount[0]:
+                        continue
+                    fd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=directory_fd)
                 except OSError as error:
                     if error.errno not in SKIP_SOURCE_ERRORS:
                         raise
-    finally:
-        os.close(root_fd)
+                    continue
+                try:
+                    opened = os.fstat(fd)
+                    if not type_check(opened.st_mode) or (opened.st_dev, os.fstatvfs(fd).f_fsid) != mount:
+                        continue
+                    destination = target / entry.name
+                    if flags == os.O_DIRECTORY:
+                        destination.mkdir(mode=0o700)
+                        copy_directory(fd, destination, mount, depth + 1)
+                    else:
+                        copy_file(fd, opened.st_size, destination)
+                finally:
+                    os.close(fd)
+
+    with open_log_source(source) as (fd, info):
+        if stat.S_ISDIR(info.st_mode):
+            copy_directory(fd, snapshot, (info.st_dev, os.fstatvfs(fd).f_fsid), 0)
+            return None
+        copy_file(fd, info.st_size, snapshot / source.name)
+        return source.name
 
 
 def _hdiutil(private: Path, *args: str, timeout: int) -> None:
@@ -82,12 +113,16 @@ def _hdiutil(private: Path, *args: str, timeout: int) -> None:
 
 
 @contextmanager
-def read_only_log_path(source: Path) -> Iterator[Path]:
+def read_only_log_path(source: Path) -> Iterator[tuple[Path, str | None]]:
     """Own a private read-only image from first file access through worker shutdown."""
-    if MOUNT_PARENT.is_relative_to(source):
-        raise ValueError("The approved log directory must not contain the temporary mount directory.")
+    folded_source = Path(str(source).casefold())
+    parent = MOUNT_PARENT
+    if Path(str(parent).casefold()).is_relative_to(folded_source):
+        parent = Path(gettempdir()).resolve(strict=True)
+        if Path(str(parent).casefold()).is_relative_to(folded_source):
+            raise ValueError("No temporary mount directory is available outside the approved log directory.")
 
-    private = Path(mkdtemp(prefix="harness-logs-", dir=MOUNT_PARENT))
+    private = Path(mkdtemp(prefix="harness-logs-", dir=parent))
     mountpoint = private / "mounted"
     try:
         with trace_span("CHAIN: Mount read-only logs", "CHAIN"):
@@ -95,7 +130,7 @@ def read_only_log_path(source: Path) -> Iterator[Path]:
             snapshot.mkdir(mode=0o700)
             mountpoint.mkdir(mode=0o700)
             image = private / "logs.dmg"
-            _copy_logs(source, snapshot)
+            selected = _copy_logs(source, snapshot)
             try:
                 _hdiutil(
                     private, "create", "-srcfolder", str(snapshot),
@@ -113,7 +148,7 @@ def read_only_log_path(source: Path) -> Iterator[Path]:
                 raise ValueError("Could not attach the read-only log image.") from None
             if not os.path.ismount(mountpoint):
                 raise ValueError("macOS did not mount the read-only log image.")
-        yield mountpoint
+        yield mountpoint, selected
     finally:
         try:
             if os.path.ismount(mountpoint):

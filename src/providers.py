@@ -94,10 +94,10 @@ class OpenAIClient:
             max_retries=0,
         )
 
-    def stream_answer(self, messages: list[Message]) -> AnswerStream:
+    def stream_answer(self, messages: list[Message], *, read_file: Optional[ReadFile] = None) -> AnswerStream:
         """Stream OpenAI answer text, handle file-read calls, and yield total token usage."""
         request_items = list(messages)
-        tools = ToolTurn(self.read_file)
+        tools = ToolTurn(self.read_file if read_file is None else read_file)
         total = TokenUsage(0, 0, 0)
         options = {
             "tools": [{"type": "function", **READ_TOOL, "parameters": READ_INPUT_SCHEMA, "strict": False}],
@@ -206,7 +206,7 @@ class ClaudeClient:
                 return "I cannot answer that question because it contains sensitive information."
         return message
 
-    def stream_answer(self, messages: list[Message]) -> AnswerStream:
+    def stream_answer(self, messages: list[Message], *, read_file: Optional[ReadFile] = None) -> AnswerStream:
         """Stream Claude answer text, handle file-read calls, and yield total token usage."""
         system_prompt: Union[str, anthropic.Omit] = anthropic.omit
         if messages and messages[0]["role"] == "system":
@@ -215,7 +215,7 @@ class ClaudeClient:
 
         request_messages = list(messages)
         total = TokenUsage(0, 0, 0)
-        tools = ToolTurn(self.read_file)
+        tools = ToolTurn(self.read_file if read_file is None else read_file)
 
         options = {
             "tools": [{**READ_TOOL, "input_schema": READ_INPUT_SCHEMA}],

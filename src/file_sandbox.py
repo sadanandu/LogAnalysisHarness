@@ -1,5 +1,6 @@
 """Start and communicate with the sandboxed file worker."""
 
+import ctypes
 import json
 import os
 import select
@@ -8,20 +9,23 @@ import subprocess
 import sys
 import sysconfig
 from contextlib import ExitStack, suppress
+from functools import lru_cache
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Optional
 
+from file_worker import MEMORY_BYTES
 from log_mount import read_only_log_path
 from phoenix_tracer import trace_span
-from tools import MAX_OFFSET, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ReadResult, open_log_root
+from tools import MAX_OFFSET, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ReadResult, open_log_root, open_log_source
 
 
 SRT_VERSION = "0.0.84"
 START_TIMEOUT = 10.0
 CALL_TIMEOUT = 5.0
+MEMORY_CHECK_SECONDS = 0.01
 SRT_PATH_ENV = "LOG_ANALYSIS_SRT"
 TRUSTED_PATH = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
 SOURCE_DIR = Path(__file__).resolve().parent
@@ -50,7 +54,8 @@ def _trusted_path(path: Path, root: Path) -> Path:
         raise FileWorkerError("Use an absolute path for the trusted SRT installation.")
     try:
         resolved = path.resolve(strict=True)
-        root_info = root.stat()
+        with open_log_source(root) as (_, root_info):
+            pass
         candidates = {path, resolved, *path.parents, *resolved.parents}
         # Case-insensitive filesystems can resolve different spellings to the same directory.
         inside_root = any(os.path.samestat(candidate.stat(), root_info) for candidate in candidates)
@@ -113,29 +118,65 @@ def worker_environment(private_dir: Path) -> dict[str, str]:
     }
 
 
-def _wait_ready(fd: int, deadline: float, *, writing: bool = False) -> None:
-    readable, writable, _ = select.select(
-        [] if writing else [fd], [fd] if writing else [], [], max(0.0, deadline - monotonic())
-    )
-    if not readable and not writable:
-        raise TimeoutError
+class _DarwinUsage(ctypes.Structure):
+    """Layout of rusage_info_v0 in the macOS SDK sys/resource.h."""
+
+    _fields_ = [
+        ("uuid", ctypes.c_uint8 * 16),
+        ("before_footprint", ctypes.c_uint64 * 7),
+        ("footprint", ctypes.c_uint64),
+        ("timestamps", ctypes.c_uint64 * 2),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _proc_pid_rusage():
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        usage = libproc.proc_pid_rusage
+    except (OSError, AttributeError):
+        raise FileWorkerError("Could not enable macOS file worker memory monitoring.") from None
+    usage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(_DarwinUsage)]
+    usage.restype = ctypes.c_int
+    return usage
+
+
+def _check_darwin_memory(pid: int) -> None:
+    usage = _DarwinUsage()
+    if _proc_pid_rusage()(pid, 0, ctypes.byref(usage)) != 0:
+        raise FileWorkerError("Could not check the macOS file worker memory budget.")
+    if usage.footprint > MEMORY_BYTES:
+        raise FileWorkerError("The file worker exceeded its memory budget.")
+
+
+def _wait_ready(fd: int, deadline: float, *, writing: bool = False, monitored_pid: Optional[int] = None) -> None:
+    while True:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        if monitored_pid is not None:
+            _check_darwin_memory(monitored_pid)
+            remaining = min(remaining, MEMORY_CHECK_SECONDS)
+        readable, writable, _ = select.select(
+            [] if writing else [fd], [fd] if writing else [], [], remaining
+        )
+        if readable or writable:
+            return
 
 
 class SRTWorker:
-    """Own one lazily started SRT process for the selected log input."""
+    """Own the approved mount and start a fresh sandbox process for each call."""
 
     def __init__(self, source: Path):
         self.source = source
         self._process: Optional[subprocess.Popen] = None
         self._private: Optional[TemporaryDirectory] = None
+        self._mac_launch: Optional[tuple[list[str], dict]] = None
+        self._monitored_pid: Optional[int] = None
         self._log_mount = ExitStack()
 
-    def _start(self) -> None:
-        with trace_span("CHAIN: Start SRT worker", "CHAIN", {
-            "harness.srt.outcome": "failed", "harness.srt.version": SRT_VERSION
-        }) as span:
-            if sys.platform != "darwin":
-                raise FileWorkerError("Sandboxed file tools currently require macOS.")
+    def _prepare_darwin(self, python: Path, stdlib: Path, private: Path) -> tuple[list[str], dict]:
+        if self._mac_launch is None:
             runtime = find_srt(self.source)
             node_path = which("node", path=TRUSTED_PATH)
             if node_path is None:
@@ -144,44 +185,70 @@ class SRTWorker:
                 )
             node = _trusted_path(Path(node_path), self.source)
             launcher = [str(node), str(runtime)]
-            python = _trusted_path(Path(sys.executable), self.source)
-            stdlib = _trusted_path(Path(sysconfig.get_path("stdlib")), self.source)
-            _trusted_path(SOURCE_DIR, self.source)
-
-            self._private = TemporaryDirectory(prefix="harness-srt-", dir="/private/tmp")
-            private = Path(self._private.name)
-            _trusted_path(private, self.source)
-            env = worker_environment(private)
             settings = private / "settings.json"
 
             version = subprocess.run(
-                [*launcher, "--version"], cwd=private, env=env,
+                [*launcher, "--version"], cwd=private, env=worker_environment(private),
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 shell=False, close_fds=True, timeout=START_TIMEOUT, check=True,
             )
             if version.stdout.strip() != SRT_VERSION.encode("ascii"):
                 raise FileWorkerError(f"Sandboxed file tools require SRT version {SRT_VERSION}.")
 
-            log_path = self._log_mount.enter_context(read_only_log_path(self.source))
+            log_path, selected = self._log_mount.enter_context(read_only_log_path(self.source))
             with open_log_root(log_path) as root:
                 mount, inode = root.mount, root.inode
             settings.write_text(json.dumps(sandbox_settings(log_path, python, stdlib)), encoding="utf-8")
-
-            self._process = subprocess.Popen(
+            self._mac_launch = (
                 [*launcher, "--settings", str(settings), "--", str(python),
                  "-I", "-S", "-B", "-c", WORKER_CODE, str(SOURCE_DIR)],
-                cwd=private, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, shell=False, close_fds=True, start_new_session=True,
-                bufsize=0,
+                {"op": "open", "root": str(log_path), "settings": str(settings), "mount": mount, "inode": inode,
+                 "selected_file": selected},
             )
+        return self._mac_launch
+
+    def _launch(self, command: list[str], private: Path, pass_fds: tuple[int, ...] = ()) -> None:
+        self._process = subprocess.Popen(
+            command,
+            cwd=private, env=worker_environment(private), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, shell=False, close_fds=True, start_new_session=True,
+            bufsize=0, pass_fds=pass_fds,
+        )
+
+    def _start(self) -> None:
+        with trace_span("CHAIN: Start file worker", "CHAIN", {
+            "harness.srt.outcome": "failed", "harness.srt.platform": sys.platform
+        }) as span:
+            if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+                raise FileWorkerError("Sandboxed file tools require macOS or Linux.")
+            if self._private is None:
+                self._private = TemporaryDirectory(
+                    prefix="harness-srt-", dir="/private/tmp" if sys.platform == "darwin" else "/tmp"
+                )
+            private = Path(self._private.name)
+            # The installed interpreter and fixed worker files are trusted independently
+            # of the selected logs, including when the launch directory is this repository.
+            python = Path(sys._base_executable).resolve(strict=True)
+            stdlib = Path(sysconfig.get_path("stdlib")).resolve(strict=True)
+            if sys.platform == "darwin":
+                command, init = self._prepare_darwin(python, stdlib, private)
+                self._launch(command, private)
+            else:
+                from linux_sandbox import linux_worker_command
+
+                with linux_worker_command(self.source, python, stdlib, SOURCE_DIR, WORKER_CODE) as (command, fds, init):
+                    self._launch(command, private, fds)
             os.set_blocking(self._process.stdin.fileno(), False)
             os.set_blocking(self._process.stdout.fileno(), False)
-            ready = self._exchange({
-                "op": "open", "root": str(log_path), "settings": str(settings),
-                "mount": mount, "inode": inode,
-            }, START_TIMEOUT)
-            if ready.keys() != {"ready"} or ready["ready"] is not True:
-                raise FileWorkerError("The SRT worker did not confirm the sandbox and log mount.")
+            ready = self._exchange(init, START_TIMEOUT)
+            pid = ready.get("pid")
+            if ready.keys() != {"ready", "pid"} or ready["ready"] is not True or type(pid) is not int or pid <= 0:
+                raise FileWorkerError("The file worker did not confirm the sandbox and log mount.")
+            if sys.platform == "darwin":
+                if os.getpgid(pid) != self._process.pid:
+                    raise FileWorkerError("Could not identify the macOS file worker process.")
+                _check_darwin_memory(pid)
+                self._monitored_pid = pid
             if span is not None:
                 span.set_attribute("harness.srt.outcome", "completed")
 
@@ -193,19 +260,27 @@ class SRTWorker:
             raise FileWorkerError("File worker request exceeds its byte limit.")
         fd = self._process.stdin.fileno()
         while data:
-            _wait_ready(fd, deadline, writing=True)
-            data = data[os.write(fd, data):]
+            _wait_ready(fd, deadline, writing=True, monitored_pid=self._monitored_pid)
+            try:
+                data = data[os.write(fd, data):]
+            except BlockingIOError:
+                continue
 
         fd = self._process.stdout.fileno()
         response = bytearray()
         while not response.endswith(b"\n"):
             if len(response) >= MAX_RESPONSE_BYTES:
                 raise FileWorkerError("File worker result exceeds its byte limit.")
-            _wait_ready(fd, deadline)
-            chunk = os.read(fd, min(8192, MAX_RESPONSE_BYTES - len(response)))
+            _wait_ready(fd, deadline, monitored_pid=self._monitored_pid)
+            try:
+                chunk = os.read(fd, min(8192, MAX_RESPONSE_BYTES - len(response)))
+            except BlockingIOError:
+                continue
             if not chunk:
                 raise FileWorkerError("The SRT worker exited before returning a result.")
             response.extend(chunk)
+        if self._monitored_pid is not None:
+            _check_darwin_memory(self._monitored_pid)
         try:
             message = json.loads(response)
         except (ValueError, RecursionError):
@@ -215,10 +290,10 @@ class SRTWorker:
         return message
 
     def read(self, path: str, offset: int) -> ReadResult:
-        starting = self._process is None
+        starting = True
         try:
-            if starting:
-                self._start()
+            self._start()
+            starting = False
             result = self._exchange({"op": "read", "path": path, "offset": offset}, CALL_TIMEOUT)
             if result.keys() == {"error"} and isinstance(result["error"], str):
                 error = result["error"]
@@ -247,33 +322,45 @@ class SRTWorker:
         except BaseException:
             self.close()
             raise
+        finally:
+            self._stop()
         raise ValueError(error)
 
-    def close(self) -> None:
+    def _stop(self, *, force: bool = False) -> None:
         process, self._process = self._process, None
-        private, self._private = self._private, None
+        self._monitored_pid = None
+        if process is None:
+            return
         try:
-            if process is not None:
-                with suppress(OSError):
-                    process.stdin.close()
+            with suppress(OSError):
+                process.stdin.close()
+            if not force:
                 try:
-                    # The SRT shell and worker inherit this process group.
-                    for signum in (signal.SIGTERM, signal.SIGKILL):
-                        try:
-                            os.killpg(process.pid, signum)
-                        except ProcessLookupError:
-                            break
-                        except PermissionError:
-                            with suppress(ProcessLookupError, PermissionError):
-                                process.send_signal(signum)
-                        try:
-                            process.wait(timeout=0.5)
-                        except subprocess.TimeoutExpired:
-                            continue
-                        break
-                finally:
-                    with suppress(OSError):
-                        process.stdout.close()
+                    process.wait(timeout=0.5)
+                    return
+                except subprocess.TimeoutExpired:
+                    pass
+
+            # Kill the whole group before waiting on the launcher. Its exit alone
+            # does not establish that the worker has exited after a timeout.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                with suppress(ProcessLookupError, PermissionError):
+                    process.kill()
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=0.5)
+        finally:
+            with suppress(OSError):
+                process.stdout.close()
+
+    def close(self) -> None:
+        private, self._private = self._private, None
+        self._mac_launch = None
+        try:
+            self._stop(force=True)
         finally:
             try:
                 self._log_mount.close()

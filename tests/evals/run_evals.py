@@ -3,8 +3,8 @@
     python3 tests/evals/run_evals.py                      # all cases, 3 runs each
     python3 tests/evals/run_evals.py --only missing_file --runs 1
 
-Uses the provider and key already saved by src/agent.py. Requires macOS with
-SRT configured as described in the README. The SRT worker mounts each case read-only.
+Uses the provider and key already saved by src/agent.py. Requires the sandbox
+runtime described in the README. The worker mounts each case read-only.
 """
 
 import argparse

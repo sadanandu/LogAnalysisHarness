@@ -3,6 +3,7 @@
 import codecs
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -17,6 +18,10 @@ MAX_OFFSET = (1 << 63) - 1
 MAX_REQUEST_BYTES = 32 * 1024
 MAX_RESPONSE_BYTES = 256 * 1024
 
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+PRIVATE_NAMES = frozenset({".api_key", ".log-analysis-harness"})
+
 
 class ReadResult(TypedDict):
     header: str
@@ -28,8 +33,60 @@ class ReadResult(TypedDict):
 @dataclass(frozen=True)
 class LogDirectory:
     fd: int
-    mount: tuple[int, int]
+    mount: tuple[int, ...]
     inode: int
+    selected_file: Optional[str] = None
+
+
+def _validate_source_path(source: Path) -> None:
+    raw_path = os.fsencode(source)
+    if source.anchor != "/" or ".." in source.parts or b"\0" in raw_path or len(raw_path) > MAX_PATH_BYTES:
+        raise ValueError("Use an absolute log path with no parent traversal.")
+
+    # Keep system trees and entire home directories outside the log mount.
+    # The normal use case of a particular log subdirectory under a home is allowed.
+    path = Path(str(source).casefold())
+    home = Path(str(Path.home()).casefold())
+    hidden = (
+        Path("/etc"), Path("/root"), Path("/proc"), Path("/sys"), Path("/dev"),
+        Path("/system"), Path("/library"), Path("/private/etc"),
+        Path("/private/var/root"), Path("/private/var/db"),
+        home / ".ssh", home / ".aws", home / "library",
+    )
+    broad_home = len(path.parts) <= 3 and path.parts[1:2] in (("home",), ("users",))
+    if (path == home or broad_home or PRIVATE_NAMES.intersection(path.parts)
+            or any(path.is_relative_to(item) or item.is_relative_to(path) for item in hidden)):
+        raise ValueError("Select a specific log file or folder outside protected system and account paths.")
+
+
+@contextmanager
+def open_log_source(source: Path) -> Iterator[tuple[int, os.stat_result]]:
+    """Pin the selected host file or directory without following any symlink."""
+    _validate_source_path(source)
+    fd = os.open("/", DIRECTORY_FLAGS)
+    try:
+        for component in source.parts[1:-1]:
+            child = os.open(component, DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+
+        before = os.stat(source.name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(before.st_mode):
+            flags = DIRECTORY_FLAGS
+        elif stat.S_ISREG(before.st_mode):
+            flags = FILE_FLAGS
+        else:
+            raise ValueError("Select a regular log file or directory without symlinks.")
+        child = os.open(source.name, flags, dir_fd=fd)
+        try:
+            info = os.fstat(child)
+            if not os.path.samestat(before, info) or stat.S_IFMT(info.st_mode) != stat.S_IFMT(before.st_mode):
+                raise ValueError("The selected log path changed while it was being opened.")
+            yield child, info
+        finally:
+            os.close(child)
+    finally:
+        os.close(fd)
 
 
 def path_parts(path: str) -> list[str]:
@@ -41,6 +98,8 @@ def path_parts(path: str) -> list[str]:
     parts = path.split("/")
     if ".." in parts:
         raise ValueError("Parent traversal is not allowed in a file path.")
+    if PRIVATE_NAMES.intersection(part.casefold() for part in parts):
+        raise ValueError("The path contains a reserved harness name.")
     if parts[-1] in ("", "."):
         raise ValueError("Provide a root-relative file path.")
     return [part for part in parts if part not in ("", ".")]
@@ -51,24 +110,51 @@ def validate_offset(offset: int) -> None:
         raise ValueError("Provide a nonnegative integer byte offset within the file offset range.")
 
 
-def read_only_mount(fd: int, info: os.stat_result) -> tuple[int, int]:
+def _linux_mount_id(fd: int) -> int:
+    """Use statx on an open descriptor, including when /proc is hidden."""
+    import ctypes
+    import struct
+
+    at_empty_path = 0x1000
+    statx_mnt_id = 0x1000
+    try:
+        statx = ctypes.CDLL(None, use_errno=True).statx
+    except AttributeError:
+        raise ValueError("Linux file tools require statx mount IDs.") from None
+    statx.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p)
+    buffer = ctypes.create_string_buffer(256)
+    if statx(fd, b"", at_empty_path, statx_mnt_id, buffer) != 0:
+        raise ValueError("Could not identify the Linux log mount.")
+    # Linux's statx ABI places the returned mask at byte 0 and stx_mnt_id at byte 144.
+    mask, mount_id = struct.unpack_from("=I140xQ", buffer)
+    if not mask & statx_mnt_id:
+        raise ValueError("Linux file tools require statx mount IDs.")
+    return mount_id
+
+
+def read_only_mount(fd: int, info: os.stat_result) -> tuple[int, ...]:
     """Return the filesystem and device identities for an opened descriptor."""
     fs = os.fstatvfs(fd)
     if not fs.f_flag & os.ST_RDONLY:
         raise ValueError("File tools require a log directory on a read-only mount.")
     filesystem = getattr(fs, "f_fsid", None)
+    if filesystem is None:
+        raise ValueError("Could not identify the read-only log mount.")
+    if sys.platform == "linux":
+        return filesystem, info.st_dev, _linux_mount_id(fd)
     if not filesystem or not info.st_dev:
         raise ValueError("Could not identify the read-only log mount.")
     return filesystem, info.st_dev
 
 
 @contextmanager
-def open_log_root(path: Path) -> Iterator[LogDirectory]:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(path, flags)
+def open_log_root(path: Path, *, selected_file: Optional[str] = None) -> Iterator[LogDirectory]:
+    if selected_file is not None and ("/" in selected_file or path_parts(selected_file) != [selected_file]):
+        raise ValueError("Provide a single log filename.")
+    fd = os.open(path, DIRECTORY_FLAGS)
     try:
         info = os.fstat(fd)
-        yield LogDirectory(fd, read_only_mount(fd, info), info.st_ino)
+        yield LogDirectory(fd, read_only_mount(fd, info), info.st_ino, selected_file)
     finally:
         os.close(fd)
 
@@ -82,25 +168,29 @@ def _check_mount(root: LogDirectory, fd: int, info: os.stat_result) -> None:
 def open_log_file(root: LogDirectory, path: str) -> Iterator[tuple[int, os.stat_result]]:
     """Walk from the open root and keep the checked descriptors alive."""
     parts = path_parts(path)
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if root.selected_file is not None and parts != [root.selected_file]:
+        raise FileNotFoundError(path)
     with ExitStack() as stack:
         directory_fd = root.fd
         _check_mount(root, directory_fd, os.fstat(directory_fd))
         for component in parts[:-1]:
-            directory_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+            directory_fd = os.open(component, DIRECTORY_FLAGS, dir_fd=directory_fd)
             stack.callback(os.close, directory_fd)
             _check_mount(root, directory_fd, os.fstat(directory_fd))
 
         filename = parts[-1]
         if not stat.S_ISREG(os.stat(filename, dir_fd=directory_fd, follow_symlinks=False).st_mode):
             raise ValueError("read requires a regular file.")
-        fd = os.open(filename, file_flags, dir_fd=directory_fd)
+        fd = os.open(filename, FILE_FLAGS, dir_fd=directory_fd)
         stack.callback(os.close, fd)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("read requires a regular file.")
-        _check_mount(root, fd, info)
+        if root.selected_file is not None and sys.platform == "linux":
+            # A single-file bind mount is separate from its empty parent mount.
+            read_only_mount(fd, info)
+        else:
+            _check_mount(root, fd, info)
         yield fd, info
 
 
