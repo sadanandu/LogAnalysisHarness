@@ -16,20 +16,34 @@ python3 -m pip install -r requirements.txt
 
 ### Analyze a log file
 
-Suppose your log is `~/logs/restore-test/run.log` and you cloned the repository
-to `~/Projects/LogAnalysisHarness`. Go to the folder containing the log and
-launch the CLI using the path to `agent.py`.
+File tools currently require macOS and Anthropic Sandbox Runtime (SRT) 0.0.84.
+Install the runtime in a trusted location outside the log directory. The worker
+looks for Node.js in the standard macOS and Homebrew executable directories.
+Install the package with npm.
 
 ```sh
-cd "$HOME/logs/restore-test"
+npm install --prefix "$HOME/.local/log-analysis-srt" @anthropic-ai/sandbox-runtime@0.0.84
+export LOG_ANALYSIS_SRT="$HOME/.local/log-analysis-srt/node_modules/.bin/srt"
+```
+
+Mount a read-only filesystem containing your logs. For example, use Disk Utility
+to create and mount a read-only disk image from a log folder. Launch the CLI
+from the mounted directory using the absolute path to `agent.py`.
+
+```sh
+cd "/Volumes/restore-test"
 python3 "$HOME/Projects/LogAnalysisHarness/src/agent.py"
 ```
 
-Replace both paths with your own. The CLI uses the folder you launch from to
-resolve relative log paths and find your previous conversation for that folder.
+Use paths relative to the launch directory, such as `./run.log` or
+`jobs/run.log`. The same resolved launch path finds its earlier conversation
+in the host session directory, so use the same mount path to resume it. The
+sandbox starts when the model first calls `read`. General chat also works
+from writable directories.
 
-On the first launch, choose `claude` and enter your API key. (OpenAI support is
-currently untested.) 
+The read-only disk image workflow was verified on macOS 27.2.1 with SRT 0.0.84.
+
+On the first launch, select `claude` or `openai` and enter the API key.
 
 At the first `Question` prompt, type this line and press Enter.
 
@@ -53,7 +67,7 @@ each `Question` prompt to ask a follow-up. The CLI sends earlier completed
 exchanges along with your new question. Press Ctrl+C to exit.
 
 ```
-user@Mac test % python3 ../LogAnalysisHarness/src/agent.py 
+user@Mac test % python3 "$HOME/Projects/LogAnalysisHarness/src/agent.py"
 Session file: /Dummy/.log-analysis-harness/sessions/test--54e4e6c414a44c1a--20261222T081216.653583Z.jsonl
 Restored 0 completed exchange(s).
 Model: claude-haiku-5-5
@@ -83,7 +97,12 @@ launches. Add `--configure` to your launch command to change the provider or key
   input and output, and keeps completed turns in memory.
 - [`src/providers.py`](src/providers.py) uses the OpenAI and Anthropic SDKs to
   stream answer text and report token usage through a common interface.
-- [`src/tools.py`](src/tools.py) provides a simple tool to read files, upto 30kb in one go. 
+- [`src/tools.py`](src/tools.py) checks the read-only file boundary and uses byte
+  offsets to read pages of up to 30 KiB.
+- [`src/tool_dispatch.py`](src/tool_dispatch.py) validates and dispatches tool
+  calls with a shared per-turn budget.
+- [`src/file_sandbox.py`](src/file_sandbox.py) runs the file worker under SRT.
+  The CLI, model calls, and session storage run in the host process.
 - [`src/session_store.py`](src/session_store.py) stores the session's history in jsonl format, so you can resume from last stage. 
 
 The loop is kept explicit so you can follow each request, response, and exit

@@ -1,12 +1,14 @@
 """Test agent output parsing and model configuration."""
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 import warnings
+from hashlib import sha256
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
@@ -134,3 +136,56 @@ class ModelConfigurationTests(unittest.TestCase):
                     "provider": provider, "model": model, "api_key": "test-key",
                 })
                 self.assertEqual(config.stat().st_mode & 0o077, 0)
+
+
+class MountedSessionTests(unittest.TestCase):
+    def test_main_resumes_existing_transcript_using_canonical_host_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            logs = base / "logs"
+            logs.mkdir()
+            alias = base / "alias"
+            alias.symlink_to(logs, target_is_directory=True)
+            storage = base / "harness"
+            sessions = storage / "sessions"
+            sessions.mkdir(parents=True)
+            digest = sha256(os.fsencode(logs)).hexdigest()[:16]
+            old = sessions / f"logs--{digest}--20200101T000000.000000Z.jsonl"
+            old.write_text(
+                json.dumps({"type": "session", "working_directory": str(logs), "started_at": "2020-01-01"})
+                + "\n"
+                + json.dumps({"type": "turn", "question": "Earlier?", "response": "Yes.", "status": "completed"})
+                + "\n",
+                encoding="utf-8",
+            )
+            previous = old.read_bytes()
+            worker = Mock()
+            client = Mock()
+            factory = Mock(return_value=client)
+
+            def chat(stream_answer, session, exchanges):
+                self.assertIs(stream_answer, client.stream_answer)
+                self.assertEqual(exchanges, [("Earlier?", "Yes.")])
+                self.assertEqual(Path(session.name).parent, sessions)
+                self.assertEqual(Path(session.name).stat().st_mode & 0o777, 0o600)
+                session.seek(0)
+                self.assertEqual(json.loads(session.readline())["working_directory"], str(logs))
+                raise EOFError
+
+            with (
+                patch("agent.Path.cwd", return_value=alias) as cwd,
+                patch("agent.harness_home", return_value=storage),
+                patch("session_store.harness_home", return_value=storage),
+                patch("agent.load_model_settings", return_value=agent.ModelSettings("claude", "test", "test")),
+                patch.dict(agent.CLIENTS, {"claude": factory}),
+                patch("agent.SRTWorker", return_value=worker) as sandbox,
+                patch("agent.run_qna", side_effect=chat),
+                patch("builtins.print"),
+            ):
+                self.assertEqual(agent.main([]), 1)
+            cwd.assert_called_once_with()
+            sandbox.assert_called_once_with(logs)
+            factory.assert_called_once_with("test", read_file=worker.read)
+            worker.read.assert_not_called()
+            worker.close.assert_called_once_with()
+            self.assertEqual(old.read_bytes(), previous)

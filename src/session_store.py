@@ -22,11 +22,14 @@ def harness_home() -> Path:
 
 
 @contextmanager
-def open_session_file(resume_path: Optional[Path] = None) -> Iterator[tuple[TextIO, list[Exchange]]]:
+def open_session_file(
+    resume_path: Optional[Path] = None, *, working_dir: Optional[Path] = None
+) -> Iterator[tuple[TextIO, list[Exchange]]]:
     """Restore completed exchanges and publish a new owner-only transcript."""
     started_at = datetime.now(timezone.utc)
     filename_timestamp = started_at.strftime("%Y%m%dT%H%M%S.%fZ")
-    working_dir = Path.cwd().resolve()
+    if working_dir is None:
+        working_dir = Path.cwd().resolve()
     directory_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", working_dir.name or "root")
     directory_name = directory_name.strip("_")[:80] or "directory"
     directory_digest = sha256(os.fsencode(working_dir)).hexdigest()[:16]

@@ -5,22 +5,32 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from tools import _open_nonblocking, read  # noqa: E402
+from tools import open_log_root, read  # noqa: E402
 
 
 class FileToolTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.log = Path(directory.name) / "run.log"
+        self.directory = Path(directory.name)
+        self.log = self.directory / "run.log"
+        self.read_only = patch("tools.os.fstatvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY, f_fsid=10))
+        self.mount_flags = self.read_only.start()
+        self.addCleanup(self.read_only.stop)
+
+    def read(self, path="run.log", offset=0):
+        with open_log_root(self.directory) as root:
+            return read(root, path, offset)
 
     def test_read_uses_byte_offset_and_reports_byte_range(self):
         self.log.write_bytes("é\nlog\n".encode("utf-8"))
 
-        result = read(str(self.log), offset=3)
+        result = self.read("./run.log", offset=3)
 
         self.assertEqual(result["text"], "log\n")
         self.assertIn("Bytes: 3–6 of 7", result["header"])
@@ -38,19 +48,19 @@ class FileToolTests(unittest.TestCase):
                 tail_bytes = tail.encode("utf-8")
                 self.log.write_bytes(prefix.encode("ascii") + tail_bytes)
 
-                first = read(self.log)
+                first = self.read()
                 self.assertEqual(first["text"], prefix)
                 self.assertEqual(first["next_offset"], prefix_size)
                 self.assertIn(f" {len(tail_bytes)} bytes remaining.", first["footer"])
 
-                second = read(self.log, first["next_offset"])
+                second = self.read(offset=first["next_offset"])
                 self.assertEqual(second["text"], tail)
                 self.assertIsNone(second["next_offset"])
 
     def test_read_replaces_invalid_and_incomplete_utf8_at_eof(self):
         self.log.write_bytes(b"a\xffb\xc3")
 
-        result = read(self.log)
+        result = self.read()
 
         self.assertEqual(result["text"], "a\ufffdb\ufffd")
         self.assertIsNone(result["next_offset"])
@@ -59,7 +69,7 @@ class FileToolTests(unittest.TestCase):
         for data, offset in ((b"", 0), (b"log", 3), (b"log", 8)):
             with self.subTest(size=len(data), offset=offset):
                 self.log.write_bytes(data)
-                result = read(self.log, offset)
+                result = self.read(offset=offset)
                 self.assertEqual(result["text"], "")
                 self.assertIsNone(result["next_offset"])
 
@@ -68,24 +78,68 @@ class FileToolTests(unittest.TestCase):
         for offset in (-1, True, 1.5, "1"):
             with self.subTest(offset=offset):
                 with self.assertRaisesRegex(ValueError, "nonnegative integer"):
-                    read(self.log, offset)
+                    self.read(offset=offset)
 
     def test_read_rejects_a_directory(self):
+        (self.directory / "jobs").mkdir()
         with self.assertRaisesRegex(ValueError, "regular file"):
-            read(self.log.parent)
+            self.read("jobs")
 
     def test_read_propagates_missing_file_error(self):
         with self.assertRaises(FileNotFoundError):
-            read(self.log)
+            self.read()
 
-    @unittest.skipUnless(hasattr(os, "O_NONBLOCK"), "Requires nonblocking file descriptors")
-    def test_open_nonblocking_preserves_requested_read_write_access(self):
-        self.log.write_bytes(b"log")
+    def test_only_known_root_relative_paths_are_accepted(self):
+        (self.directory / "jobs").mkdir()
+        (self.directory / "jobs" / "run.log").write_text("nested")
+        self.assertEqual(self.read("jobs/run.log")["text"], "nested")
+        for path in (str(self.log), "../run.log", "jobs/../run.log"):
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    self.read(path)
 
-        descriptor = _open_nonblocking(str(self.log), os.O_RDWR)
-        self.addCleanup(os.close, descriptor)
+    def test_file_and_directory_symlinks_are_rejected(self):
+        self.log.write_text("content")
+        (self.directory / "alias.log").symlink_to(self.log)
+        (self.directory / "alias").symlink_to(self.directory, target_is_directory=True)
+        for path in ("alias.log", "alias/run.log"):
+            with self.subTest(path=path):
+                with self.assertRaises((OSError, ValueError)):
+                    self.read(path)
 
-        self.assertFalse(os.get_blocking(descriptor))
-        self.assertEqual(os.read(descriptor, 3), b"log")
-        os.write(descriptor, b"!")
-        self.assertEqual(self.log.read_bytes(), b"log!")
+    def test_special_files_are_rejected(self):
+        os.mkfifo(self.log)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            self.read()
+
+    def test_open_uses_relative_read_only_nonblocking_no_follow_flags(self):
+        self.log.write_text("log")
+        with patch("tools.os.open", wraps=os.open) as open_file:
+            self.read()
+        self.assertEqual(open_file.call_args.args, ("run.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+        self.assertIsInstance(open_file.call_args.kwargs["dir_fd"], int)
+
+    def test_writable_or_unidentified_mount_is_rejected(self):
+        for flags in (
+            SimpleNamespace(f_flag=0, f_fsid=10),
+            SimpleNamespace(f_flag=os.ST_RDONLY),
+        ):
+            with self.subTest(flags=flags):
+                self.mount_flags.return_value = flags
+                with self.assertRaises(ValueError):
+                    self.read()
+
+    def test_nested_mount_is_rejected_at_directory_and_file(self):
+        nested = self.directory / "nested"
+        nested.mkdir()
+        file = nested / "run.log"
+        file.write_text("different mount")
+
+        for path in (nested, file):
+            with self.subTest(path=path):
+                inode = path.stat().st_ino
+                self.mount_flags.side_effect = lambda fd: SimpleNamespace(
+                    f_flag=os.ST_RDONLY, f_fsid=11 if os.fstat(fd).st_ino == inode else 10
+                )
+                with self.assertRaisesRegex(ValueError, "mount boundary"):
+                    self.read("nested/run.log")

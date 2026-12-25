@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NoReturn, Optional, TextIO
 
+from file_sandbox import SRTWorker
 from phoenix_tracer import configure_tracing, mark_failed, set_span_value, trace_span
 from providers import APIKeyRejectedError, AnswerStream, ClaudeClient, Message, OpenAIClient, TokenUsage
 from session_store import Exchange, append_turn, harness_home, open_session_file
@@ -268,6 +269,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="send spans, including their inputs and outputs, to Phoenix")
     args = parser.parse_args(argv)
     try:
+        launch_dir = Path.cwd().resolve()
         config_file = harness_home() / "config.json"
         settings = None if args.configure else load_model_settings(config_file)
         if settings is None:
@@ -277,7 +279,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             with trace_span(
                 "CHAIN: Load session", "CHAIN", input_value={"resume": str(args.resume) if args.resume else None}
             ) as span:
-                session_file, exchanges = resources.enter_context(open_session_file(args.resume))
+                session_file, exchanges = resources.enter_context(open_session_file(args.resume, working_dir=launch_dir))
                 if span is not None:
                     set_span_value(span, "output", {
                         "session_file": Path(session_file.name).name,
@@ -286,7 +288,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     span.set_attribute("harness.session.restored_turns", len(exchanges))
             print(f"Session file: {session_file.name}")
             print(f"Restored {len(exchanges)} completed exchange(s).")
-            client = CLIENTS[settings.provider](settings.api_key)
+            worker = resources.enter_context(closing(SRTWorker(launch_dir)))
+            client = CLIENTS[settings.provider](settings.api_key, read_file=worker.read)
             client.model = settings.model
             print(f"Model: {client.model}")
             run_qna(client.stream_answer, session_file, exchanges)
