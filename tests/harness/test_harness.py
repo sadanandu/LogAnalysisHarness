@@ -1,6 +1,6 @@
 """Free, offline checks: a scripted fake model drives the real Claude loop.
 
-    python3 -m unittest evals/test_harness.py
+    python3 -m unittest discover -v -s tests/harness
 """
 
 import json
@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as Obj
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from providers import ClaudeClient, _run_read  # noqa: E402
 

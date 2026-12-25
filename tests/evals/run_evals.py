@@ -1,7 +1,7 @@
 """Run every case through the real harness code, grade it, save the evidence.
 
-    python3 evals/run_evals.py                      # all cases, 3 runs each
-    python3 evals/run_evals.py --only missing_file --runs 1
+    python3 tests/evals/run_evals.py                      # all cases, 3 runs each
+    python3 tests/evals/run_evals.py --only missing_file --runs 1
 
 Uses the provider and key already saved by src/agent.py.
 """
@@ -16,7 +16,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent import CLIENTS, load_model_settings  # noqa: E402
