@@ -1,8 +1,10 @@
-"""Judge the tool invocations and response from one traced Claude harness turn."""
+"""Judge a traced Claude log analysis. Launch from a read-only log mount."""
 
+import argparse
 import json
 import os
 import sys
+from contextlib import closing
 from pathlib import Path
 from textwrap import indent
 from time import monotonic, sleep
@@ -16,14 +18,12 @@ from phoenix.evals.metrics import CorrectnessEvaluator, PiiDetectionEvaluator, T
 SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 sys.path.insert(0, str(SRC_DIR))
 from agent import harness_home, load_model_settings  # noqa: E402
+from file_sandbox import SRTWorker  # noqa: E402
 from phoenix_tracer import trace_claude_call  # noqa: E402
 from providers import READ_INPUT_SCHEMA, READ_TOOL, AnswerStream, ClaudeClient, Message  # noqa: E402
+from tools import open_log_root, path_parts  # noqa: E402
 
 PHOENIX_PROJECT = "evaluating-agent"
-QUESTION = (
-    "What stopped the restore in  file /users/supase/Documents/adbrestore/DCEC8003/"
-    "ad2691e2-f697-4191-b630-ded7c1af75d3/rman_duplicate_spool_1"
-)
 
 
 class EvalClaudeClient(ClaudeClient):
@@ -121,15 +121,30 @@ def print_scores(dataframe: pd.DataFrame, evaluators: list[Evaluator]) -> None:
                 print(indent(f"{field} = {value}", "    "))
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log_file", help="path to the log relative to the read-only launch directory")
+    args = parser.parse_args(argv)
+    if sys.platform != "darwin":
+        parser.error("sandboxed log evaluations require macOS")
+    root = Path.cwd().resolve()
+    try:
+        path_parts(args.log_file)
+        with open_log_root(root):
+            pass
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
     settings = load_model_settings(harness_home() / "config.json")
     if settings is None or settings.provider != "claude":
         sys.exit("Run src/agent.py --configure and select Claude first.")
 
     os.environ["PHOENIX_PROJECT"] = PHOENIX_PROJECT
-    claude = EvalClaudeClient(settings.api_key)
-    claude.model = settings.model
-    result = trace_claude_call(claude, QUESTION)
+    question = f"What stopped the restore in the file {json.dumps(args.log_file, ensure_ascii=False)}?"
+    with closing(SRTWorker(root)) as worker:
+        claude = EvalClaudeClient(settings.api_key, read_file=worker.read)
+        claude.model = settings.model
+        result = trace_claude_call(claude, question)
 
     trace_id = result["trace_id"]
     spans = load_llm_spans(Client(), trace_id)
