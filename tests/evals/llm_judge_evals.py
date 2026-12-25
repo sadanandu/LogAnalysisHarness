@@ -1,4 +1,4 @@
-"""Judge a traced Claude log analysis. Launch from a read-only log mount."""
+"""Judge a traced Claude log analysis from the current log directory."""
 
 import argparse
 import json
@@ -21,7 +21,7 @@ from agent import harness_home, load_model_settings  # noqa: E402
 from file_sandbox import SRTWorker  # noqa: E402
 from phoenix_tracer import trace_claude_call  # noqa: E402
 from providers import READ_INPUT_SCHEMA, READ_TOOL, AnswerStream, ClaudeClient, Message  # noqa: E402
-from tools import open_log_root, path_parts  # noqa: E402
+from tools import path_parts  # noqa: E402
 
 PHOENIX_PROJECT = "evaluating-agent"
 
@@ -123,16 +123,14 @@ def print_scores(dataframe: pd.DataFrame, evaluators: list[Evaluator]) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("log_file", help="path to the log relative to the read-only launch directory")
+    parser.add_argument("log_file", help="path to the log relative to the current directory")
     args = parser.parse_args(argv)
     if sys.platform != "darwin":
         parser.error("sandboxed log evaluations require macOS")
     root = Path.cwd().resolve()
     try:
         path_parts(args.log_file)
-        with open_log_root(root):
-            pass
-    except (OSError, ValueError) as error:
+    except ValueError as error:
         parser.error(str(error))
 
     settings = load_model_settings(harness_home() / "config.json")

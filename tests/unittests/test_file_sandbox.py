@@ -2,11 +2,12 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -20,6 +21,7 @@ from file_sandbox import (  # noqa: E402
     sandbox_settings,
     worker_environment,
 )
+from log_mount import _copy_logs  # noqa: E402
 
 
 class SandboxWorkerTests(unittest.TestCase):
@@ -35,11 +37,142 @@ class SandboxWorkerTests(unittest.TestCase):
         self.assertIsNone(self.worker._process)
         self.assertIsNone(self.worker._private)
 
-    def test_startup_checks_the_host_mount_before_resolving_srt(self):
-        with patch("file_sandbox.sys.platform", "darwin"), patch("file_sandbox.find_srt") as find:
-            with self.assertRaisesRegex(FileWorkerError, "read-only mount"):
-                self.worker.read("run.log", 0)
-        find.assert_not_called()
+    def test_writable_root_mounts_one_read_only_snapshot_for_all_reads(self):
+        (self.root / "subdir").mkdir()
+        (self.root / "subdir" / "run.log").write_text("restore complete")
+        os.mkfifo(self.root / "pipe")
+        with tempfile.TemporaryDirectory() as outside:
+            (Path(outside) / "outside.log").write_text("outside the approved root")
+            (self.root / "link.log").symlink_to(Path(outside) / "outside.log")
+            (self.root / "link-dir").symlink_to(outside, target_is_directory=True)
+            self._check_owned_image()
+
+    def test_selected_file_mount_contains_only_its_basename(self):
+        source = self.root / "run [1].log"
+        source.write_text("restore complete")
+        (self.root / "sibling.log").write_text("unselected log")
+        self.worker = SRTWorker(source)
+        self.addCleanup(self.worker.close)
+        self._check_owned_image(read_path=source.name)
+
+    def test_snapshot_skips_a_nested_filesystem(self):
+        nested = self.root / "nested"
+        nested.mkdir()
+        (nested / "outside.log").write_text("do not stage")
+        (self.root / "run.log").write_text("selected")
+
+        real_fstatvfs = os.fstatvfs
+        nested_inode = nested.stat().st_ino
+
+        def filesystem(fd):
+            info = real_fstatvfs(fd)
+            return SimpleNamespace(f_fsid=info.f_fsid + (os.fstat(fd).st_ino == nested_inode))
+
+        with tempfile.TemporaryDirectory() as snapshot, patch("log_mount.os.fstatvfs", side_effect=filesystem):
+            _copy_logs(self.root, Path(snapshot))
+            self.assertEqual([path.name for path in Path(snapshot).iterdir()], ["run.log"])
+
+    def test_selecting_a_special_file_fails_before_image_creation(self):
+        source = self.root / "pipe"
+        os.mkfifo(source)
+        with tempfile.TemporaryDirectory() as snapshot:
+            with self.assertRaisesRegex(ValueError, "regular log file"):
+                _copy_logs(source, Path(snapshot))
+
+    def _check_owned_image(self, *, read_path="subdir/run.log", invalid_mount=False,
+                           attach_fails=False, detach_fails=False):
+        mounted = None
+        workspace = None
+        detached = []
+        expected_page = {"header": "", "text": "restore complete", "footer": "", "next_offset": None}
+
+        def run(command, **kwargs):
+            nonlocal mounted, workspace
+            self.assertFalse(kwargs.get("shell", False))
+            if command[0] != "/usr/bin/hdiutil":
+                return SimpleNamespace(stdout=b"0.0.84\n")
+            verb = command[1]
+            if verb == "create":
+                snapshot = Path(command[command.index("-srcfolder") + 1])
+                workspace = snapshot.parent
+                self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+                self.assertIn("UDRO", command)
+                if not invalid_mount and not attach_fails:
+                    files = [str(path.relative_to(snapshot)) for path in snapshot.rglob("*") if not path.is_dir()]
+                    self.assertEqual(files, [read_path])
+                    self.assertEqual((snapshot / read_path).read_text(), "restore complete")
+                    self.assertFalse((snapshot / "link-dir").is_symlink())
+                return
+            if verb == "attach":
+                self.assertIn("-readonly", command)
+                mounted = Path(command[command.index("-mountpoint") + 1])
+                if attach_fails:
+                    raise subprocess.CalledProcessError(1, command)
+                return
+            self.assertEqual(verb, "detach")
+            self.assertEqual(command[-1], str(mounted))
+            if not invalid_mount and not attach_fails:
+                popen.return_value.wait.assert_called_once()
+            detached.append(mounted)
+            if detach_fails:
+                raise subprocess.CalledProcessError(1, command)
+            mounted = None
+
+        @contextmanager
+        def log_root(path):
+            if invalid_mount:
+                raise ValueError("File tools require a log directory on a read-only mount.")
+            self.assertEqual(path, mounted)
+            yield SimpleNamespace(mount=(1, 2), inode=3)
+
+        node = self.root.parent / "node"
+        node.touch(mode=0o700)
+        with (
+            patch("file_sandbox.sys.platform", "darwin"),
+            patch("file_sandbox.open_log_root", side_effect=log_root),
+            patch("file_sandbox.which", return_value=str(node)),
+            patch("file_sandbox.find_srt", return_value=Path("/trusted/srt")),
+            patch("file_sandbox.subprocess.run", side_effect=run),
+            patch("file_sandbox.os.path.ismount", side_effect=lambda path: Path(path) == mounted),
+            patch("file_sandbox.subprocess.Popen") as popen,
+            patch("file_sandbox.os.set_blocking"),
+            patch("file_sandbox.os.killpg"),
+            patch.object(self.worker, "_exchange", side_effect=[{"ready": True}, expected_page, expected_page]) as exchange,
+        ):
+            if invalid_mount or attach_fails:
+                error = "read-only mount" if invalid_mount else "attach the read-only log image"
+                with self.assertRaisesRegex(FileWorkerError, error):
+                    self.worker.read(read_path, 0)
+                popen.assert_not_called()
+                exchange.assert_not_called()
+            else:
+                self.assertEqual(self.worker.read(read_path, 0), expected_page)
+                self.assertEqual(self.worker.read(read_path, 0), expected_page)
+                opened = exchange.call_args_list[0].args[0]
+                self.assertEqual(opened["root"], str(mounted))
+                self.assertEqual(opened["mount"], (1, 2))
+                self.assertEqual(opened["inode"], 3)
+                settings = json.loads(Path(opened["settings"]).read_text())
+                allowed = settings["filesystem"]["allowRead"]
+                self.assertIn({"path": str(mounted), "literal": True}, allowed)
+                self.assertNotIn({"path": str(self.root), "literal": True}, allowed)
+                self.assertNotIn({"path": str(self.worker.source), "literal": True}, allowed)
+                self.assertEqual(popen.call_count, 1)
+                self.assertEqual(detached, [])
+            self.worker.close()
+        self.assertEqual(len(detached), 1)
+        self.assertIsNotNone(workspace)
+        self.assertEqual(workspace.exists(), detach_fails)
+
+    def test_worker_rejects_an_attached_image_without_a_read_only_mount(self):
+        self._check_owned_image(invalid_mount=True)
+
+    def test_worker_detaches_a_partially_attached_image_after_failure(self):
+        self._check_owned_image(attach_fails=True)
+
+    def test_detach_failure_preserves_the_original_error_and_image(self):
+        with self.assertWarnsRegex(RuntimeWarning, "Could not clean up temporary log image"):
+            self._check_owned_image(invalid_mount=True, detach_fails=True)
 
     def test_settings_have_only_literal_approved_reads_no_writes_or_network(self):
         root = self.root / "logs [run]"
@@ -74,7 +207,7 @@ class SandboxWorkerTests(unittest.TestCase):
     def test_startup_refuses_the_wrong_srt_release_before_launch(self):
         with (
             patch("file_sandbox.sys.platform", "darwin"),
-            patch("file_sandbox.open_log_root") as log_root,
+            patch("file_sandbox.read_only_log_path") as mount,
             patch("file_sandbox.find_srt", return_value=Path("/trusted/srt")),
             patch("file_sandbox.which", return_value="/trusted/node"),
             patch("file_sandbox._trusted_path", side_effect=lambda path, _root: path),
@@ -82,12 +215,12 @@ class SandboxWorkerTests(unittest.TestCase):
             patch("file_sandbox.subprocess.run", return_value=SimpleNamespace(stdout=b"0.0.0\n")),
             patch("file_sandbox.subprocess.Popen") as popen,
         ):
-            log_root.return_value.__enter__.return_value = SimpleNamespace(mount=(1, 2), inode=3)
             temp_dir.return_value.name = str(self.root)
             with self.assertRaisesRegex(FileWorkerError, "require SRT version"):
                 self.worker.read("run.log", 0)
         self.assertIsNone(self.worker._private)
         temp_dir.return_value.cleanup.assert_called_once_with()
+        mount.assert_not_called()
         popen.assert_not_called()
 
     def test_startup_rejects_node_from_the_log_mount_before_launch(self):
@@ -98,8 +231,6 @@ class SandboxWorkerTests(unittest.TestCase):
         (bin_dir / "node").symlink_to(node)
         root_alias = self.root.parent / "logs-alias"
         root_alias.symlink_to(self.root, target_is_directory=True)
-        mount = SimpleNamespace(mount=(1, 2), inode=3)
-
         original_resolve = Path.resolve
 
         def resolve(path, **kwargs):
@@ -110,7 +241,7 @@ class SandboxWorkerTests(unittest.TestCase):
             with (
                 self.subTest(search_dir=search_dir),
                 patch("file_sandbox.sys.platform", "darwin"),
-                patch("file_sandbox.open_log_root", return_value=nullcontext(mount)),
+                patch("file_sandbox.read_only_log_path") as prepare_mount,
                 patch("file_sandbox.TRUSTED_PATH", str(search_dir)),
                 patch("file_sandbox.find_srt", return_value=Path("/trusted/srt")),
                 patch.object(Path, "resolve", autospec=True, side_effect=resolve),
@@ -119,6 +250,7 @@ class SandboxWorkerTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(FileWorkerError, "runtime and approved log directory must be separate"):
                     self.worker.read("run.log", 0)
+                prepare_mount.assert_not_called()
                 version.assert_not_called()
                 popen.assert_not_called()
 
@@ -131,10 +263,12 @@ class SandboxWorkerTests(unittest.TestCase):
         private.mkdir()
         temp_dir = SimpleNamespace(name=str(private), cleanup=Mock())
         runtime = trusted / "srt"
+        mounted = trusted / "mounted"
         mount = SimpleNamespace(mount=(1, 2), inode=3)
 
         with (
             patch("file_sandbox.sys.platform", "darwin"),
+            patch("file_sandbox.read_only_log_path", return_value=nullcontext(mounted)),
             patch("file_sandbox.open_log_root", return_value=nullcontext(mount)),
             patch("file_sandbox.TRUSTED_PATH", str(trusted)),
             patch("file_sandbox.find_srt", return_value=runtime),

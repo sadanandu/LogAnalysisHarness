@@ -5,7 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -30,26 +30,13 @@ PAGE = {"header": "file", "text": "restore failed", "footer": "end", "next_offse
 
 
 class CodeEvalRunnerTests(unittest.TestCase):
-    def test_mounts_case_logs_read_only_and_detaches_on_failure(self):
-        def check_command(args, **_kwargs):
-            if args[1] == "create":
-                logs = Path(args[args.index("-srcfolder") + 1])
+    def test_case_logs_writes_synthetic_sources_and_cleans_them_up_on_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "case failed"):
+            with run_evals.case_logs([CASE]) as logs:
                 self.assertEqual((logs / "case" / "run.log").read_text(), "restore failed\n")
+                raise RuntimeError("case failed")
 
-        with (
-            patch.object(run_evals.subprocess, "run", side_effect=check_command) as run,
-            patch.object(run_evals, "open_log_root", return_value=nullcontext()) as check_root,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "case failed"):
-                with run_evals.mounted_case_logs([CASE]) as mount:
-                    raise RuntimeError("case failed")
-
-        create, attach, detach = [call.args[0] for call in run.call_args_list]
-        self.assertIn("UDRO", create)
-        self.assertIn("-readonly", attach)
-        self.assertEqual(attach[attach.index("-mountpoint") + 1], str(mount))
-        self.assertEqual(detach, ["/usr/bin/hdiutil", "detach", str(mount)])
-        check_root.assert_called_once_with(mount)
+        self.assertFalse(logs.exists())
 
     def test_both_providers_receive_the_worker_and_record_reads(self):
         for provider in ("claude", "openai"):
@@ -110,14 +97,13 @@ class CodeEvalRunnerTests(unittest.TestCase):
 
 
 class JudgeEvalRunnerTests(unittest.TestCase):
-    def test_judge_uses_the_canonical_launch_dir_and_a_relative_path(self):
+    def test_judge_passes_the_writable_launch_dir_and_a_relative_path_to_srt(self):
         log_file = "jobs/run log.txt"
         settings = SimpleNamespace(provider="claude", api_key="fake-key", model="test-model")
         root = Path.cwd().resolve()
         with (
             patch.object(llm_judge_evals.sys, "platform", "darwin"),
             patch.object(llm_judge_evals.os, "environ", {}),
-            patch.object(llm_judge_evals, "open_log_root", return_value=nullcontext()) as check_root,
             patch.object(llm_judge_evals, "load_model_settings", return_value=settings),
             patch.object(llm_judge_evals, "SRTWorker") as worker,
             patch.object(llm_judge_evals, "EvalClaudeClient") as client,
@@ -127,25 +113,21 @@ class JudgeEvalRunnerTests(unittest.TestCase):
         ):
             llm_judge_evals.main([log_file])
 
-        check_root.assert_called_once_with(root)
         worker.assert_called_once_with(root)
         client.assert_called_once_with("fake-key", read_file=worker.return_value.read)
         self.assertEqual(client.return_value.model, "test-model")
         trace.assert_called_once_with(client.return_value, f"What stopped the restore in the file {json.dumps(log_file)}?")
         worker.return_value.close.assert_called_once_with()
 
-    def test_judge_rejects_absolute_and_writable_inputs_before_starting_worker(self):
-        for path, expected in (("/other/run.log", "root-relative"), ("run.log", "read-only mount")):
-            with self.subTest(path=path):
-                with (
-                    patch.object(llm_judge_evals.sys, "platform", "darwin"),
-                    patch.object(llm_judge_evals, "open_log_root", side_effect=ValueError("read-only mount")),
-                    patch.object(llm_judge_evals, "SRTWorker") as worker,
-                    redirect_stderr(io.StringIO()) as stderr,
-                    self.assertRaises(SystemExit) as error,
-                ):
-                    llm_judge_evals.main([path])
+    def test_judge_rejects_absolute_paths_before_starting_worker(self):
+        with (
+            patch.object(llm_judge_evals.sys, "platform", "darwin"),
+            patch.object(llm_judge_evals, "SRTWorker") as worker,
+            redirect_stderr(io.StringIO()) as stderr,
+            self.assertRaises(SystemExit) as error,
+        ):
+            llm_judge_evals.main(["/other/run.log"])
 
-                self.assertEqual(error.exception.code, 2)
-                self.assertIn(expected, stderr.getvalue())
-                worker.assert_not_called()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("root-relative", stderr.getvalue())
+        worker.assert_not_called()

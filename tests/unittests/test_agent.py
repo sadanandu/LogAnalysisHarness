@@ -138,7 +138,7 @@ class ModelConfigurationTests(unittest.TestCase):
                 self.assertEqual(config.stat().st_mode & 0o077, 0)
 
 
-class MountedSessionTests(unittest.TestCase):
+class LogInputSessionTests(unittest.TestCase):
     def test_main_resumes_existing_transcript_using_canonical_host_path(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -189,3 +189,31 @@ class MountedSessionTests(unittest.TestCase):
             worker.read.assert_not_called()
             worker.close.assert_called_once_with()
             self.assertEqual(old.read_bytes(), previous)
+
+    def test_main_passes_the_selected_file_or_directory_to_the_worker_and_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            logs = base / "logs"
+            logs.mkdir()
+            selected_file = logs / "run.log"
+            selected_file.touch()
+            alias = base / "log-alias"
+            alias.symlink_to(logs, target_is_directory=True)
+
+            for argument, source in ((alias, logs), (alias / "run.log", selected_file)):
+                with (
+                    self.subTest(argument=argument),
+                    patch("agent.harness_home", return_value=base),
+                    patch("agent.load_model_settings", return_value=agent.ModelSettings("claude", "test", "test")),
+                    patch.dict(agent.CLIENTS, {"claude": Mock()}),
+                    patch("agent.open_session_file") as session,
+                    patch("agent.SRTWorker") as worker,
+                    patch("agent.run_qna", side_effect=KeyboardInterrupt),
+                    patch("builtins.print"),
+                ):
+                    session.return_value.__enter__.return_value = Mock(name="transcript"), []
+                    self.assertEqual(agent.main(["--logs", str(argument)]), 1)
+                    session.assert_called_once_with(None, working_dir=source)
+                    worker.assert_called_once_with(source)
+                    worker.return_value.read.assert_not_called()
+                    worker.return_value.close.assert_called_once_with()

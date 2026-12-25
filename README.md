@@ -14,7 +14,7 @@ From the repository root, use Python 3.9 or later to install the SDKs.
 python3 -m pip install -r requirements.txt
 ```
 
-### Analyze a log file
+### Analyze a log file or directory
 
 File tools currently require macOS, Node.js 22.12.0 or later, and Anthropic Sandbox
 Runtime (SRT) 0.0.84. Install Node.js in a standard macOS or Homebrew executable
@@ -26,22 +26,26 @@ npm install --prefix "$HOME/.local/log-analysis-srt" @anthropic-ai/sandbox-runti
 export LOG_ANALYSIS_SRT="$HOME/.local/log-analysis-srt/node_modules/.bin/srt"
 ```
 
-Mount a read-only filesystem containing your logs. For example, use Disk Utility
-to create and mount a read-only disk image from a log folder. Launch the CLI
-from the mounted directory using the absolute path to `agent.py`.
+Pass a regular log file or a directory to `--logs`. The current directory is
+used when `--logs` is omitted.
 
 ```sh
-cd "/Volumes/restore-test"
-python3 "$HOME/Projects/LogAnalysisHarness/src/agent.py"
+python3 src/agent.py --logs "/path/to/restore-logs"
+python3 src/agent.py --logs "/path/to/restore-logs/run.log"
 ```
 
-Use paths relative to the launch directory, such as `./run.log` or
-`jobs/run.log`. The same resolved launch path finds its earlier conversation
-in the host session directory, so use the same mount path to resume it. The
-sandbox starts when the model first calls `read`. General chat also works
-from writable directories.
+On the first file read, the SRT worker launcher creates and attaches a private
+read-only disk image. It includes only the selected file or regular files
+under the selected directory. It skips symlinks, special files, and nested
+mounts. Use paths relative to the selected directory, such as `jobs/run.log`,
+or the selected file's basename, such as `run.log`.
 
-The read-only disk image workflow was verified on macOS 27.2.1 with SRT 0.0.84.
+The image needs temporary disk space for a copy of the input. File reads share
+that copy until the worker closes and detaches the image. Start a new session
+to pick up changes to the source logs. The resolved input path identifies the
+conversation. General chat starts without mounting anything.
+
+Automatic file and directory mounts were verified on macOS 27.2.1 with SRT 0.0.84.
 
 On the first launch, select `claude` or `openai` and enter the API key.
 
@@ -102,7 +106,8 @@ launches. Add `--configure` to your launch command to change the provider or key
 - [`src/tool_dispatch.py`](src/tool_dispatch.py) validates and dispatches tool
   calls with a shared per-turn budget.
 - [`src/file_sandbox.py`](src/file_sandbox.py) runs the file worker under SRT.
-  The CLI, model calls, and session storage run in the host process.
+  It owns the read-only log mount. The CLI, model calls, and session storage
+  run in the host process.
 - [`src/session_store.py`](src/session_store.py) stores the session's history in jsonl format, so you can resume from last stage. 
 
 The loop is kept explicit so you can follow each request, response, and exit

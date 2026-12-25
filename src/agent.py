@@ -262,14 +262,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resume", type=Path, metavar="SESSION_FILE",
-                        help="resume an older transcript for the current working directory")
+                        help="resume an older transcript for the selected log input")
+    parser.add_argument("--logs", type=Path, metavar="PATH",
+                        help="log file or directory to mount automatically (default: current directory)")
     parser.add_argument("--configure", action="store_true",
                         help="choose a new provider and API key before starting the session")
     parser.add_argument("--trace", action="store_true",
                         help="send spans, including their inputs and outputs, to Phoenix")
     args = parser.parse_args(argv)
     try:
-        launch_dir = Path.cwd().resolve()
+        log_input = (args.logs.expanduser() if args.logs is not None else Path.cwd()).resolve()
         config_file = harness_home() / "config.json"
         settings = None if args.configure else load_model_settings(config_file)
         if settings is None:
@@ -279,7 +281,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             with trace_span(
                 "CHAIN: Load session", "CHAIN", input_value={"resume": str(args.resume) if args.resume else None}
             ) as span:
-                session_file, exchanges = resources.enter_context(open_session_file(args.resume, working_dir=launch_dir))
+                session_file, exchanges = resources.enter_context(open_session_file(args.resume, working_dir=log_input))
                 if span is not None:
                     set_span_value(span, "output", {
                         "session_file": Path(session_file.name).name,
@@ -288,7 +290,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     span.set_attribute("harness.session.restored_turns", len(exchanges))
             print(f"Session file: {session_file.name}")
             print(f"Restored {len(exchanges)} completed exchange(s).")
-            worker = resources.enter_context(closing(SRTWorker(launch_dir)))
+            worker = resources.enter_context(closing(SRTWorker(log_input)))
             client = CLIENTS[settings.provider](settings.api_key, read_file=worker.read)
             client.model = settings.model
             print(f"Model: {client.model}")

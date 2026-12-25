@@ -4,13 +4,12 @@
     python3 tests/evals/run_evals.py --only missing_file --runs 1
 
 Uses the provider and key already saved by src/agent.py. Requires macOS with
-SRT configured as described in the README. Mounts the synthetic logs read-only.
+SRT configured as described in the README. The SRT worker mounts each case read-only.
 """
 
 import argparse
 import json
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -26,35 +25,18 @@ from cases import CASES  # noqa: E402
 from file_sandbox import FileWorkerError, SRTWorker  # noqa: E402
 from providers import TokenUsage  # noqa: E402
 from session_store import harness_home  # noqa: E402
-from tools import open_log_root  # noqa: E402
 
 
 @contextmanager
-def mounted_case_logs(cases):
-    """Mount one read-only image with a separate log directory for each case."""
+def case_logs(cases):
+    """Write a separate synthetic log directory for each case."""
     with tempfile.TemporaryDirectory(prefix="harness-evals-") as folder:
-        temporary = Path(folder).resolve()
-        logs = temporary / "logs"
-        logs.mkdir()
-        mount = temporary / "mounted"
-        mount.mkdir()
+        logs = Path(folder).resolve()
         for case in cases:
             case_dir = logs / case["id"]
             case_dir.mkdir()
             (case_dir / "run.log").write_text("\n".join(case["log"]) + "\n", encoding="utf-8")
-
-        image = temporary / "cases.dmg"
-        hdiutil = "/usr/bin/hdiutil"
-        subprocess.run([hdiutil, "create", "-srcfolder", str(logs), "-format", "UDRO", str(image)],
-                       check=True, stdout=subprocess.DEVNULL)
-        subprocess.run([hdiutil, "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(image)],
-                       check=True, stdout=subprocess.DEVNULL)
-        try:
-            with open_log_root(mount):
-                pass
-            yield mount
-        finally:
-            subprocess.run([hdiutil, "detach", str(mount)], check=True, stdout=subprocess.DEVNULL)
+        yield logs
 
 
 def run_case(settings, case, log_root):
@@ -126,11 +108,11 @@ def main(argv=None):
     results_dir.mkdir(parents=True, exist_ok=True)
     results_file = results_dir / f"{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     total_passed = 0
-    with mounted_case_logs(cases) as mount, results_file.open("w", encoding="utf-8") as output:
+    with case_logs(cases) as logs, results_file.open("w", encoding="utf-8") as output:
         for case in cases:
             passed, reasons = 0, []
             for run in range(1, args.runs + 1):
-                trace = run_case(settings, case, mount / case["id"])
+                trace = run_case(settings, case, logs / case["id"])
                 problems = grade(case, trace)
                 passed += not problems
                 reasons += [reason for reason in problems if reason not in reasons]

@@ -7,13 +7,14 @@ import signal
 import subprocess
 import sys
 import sysconfig
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Optional
 
+from log_mount import read_only_log_path
 from phoenix_tracer import trace_span
 from tools import MAX_OFFSET, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ReadResult, open_log_root
 
@@ -121,12 +122,13 @@ def _wait_ready(fd: int, deadline: float, *, writing: bool = False) -> None:
 
 
 class SRTWorker:
-    """Own one lazily started SRT process for the current approved log root."""
+    """Own one lazily started SRT process for the selected log input."""
 
-    def __init__(self, root: Path):
-        self.root = root
+    def __init__(self, source: Path):
+        self.source = source
         self._process: Optional[subprocess.Popen] = None
         self._private: Optional[TemporaryDirectory] = None
+        self._log_mount = ExitStack()
 
     def _start(self) -> None:
         with trace_span("CHAIN: Start SRT worker", "CHAIN", {
@@ -134,26 +136,23 @@ class SRTWorker:
         }) as span:
             if sys.platform != "darwin":
                 raise FileWorkerError("Sandboxed file tools currently require macOS.")
-            with open_log_root(self.root) as root:
-                mount, inode = root.mount, root.inode
-
-            runtime = find_srt(self.root)
+            runtime = find_srt(self.source)
             node_path = which("node", path=TRUSTED_PATH)
             if node_path is None:
                 raise FileWorkerError(
                     "Install Node.js 22.12.0 or later in a standard macOS or Homebrew executable directory."
                 )
-            node = _trusted_path(Path(node_path), self.root)
+            node = _trusted_path(Path(node_path), self.source)
             launcher = [str(node), str(runtime)]
-            python = _trusted_path(Path(sys.executable), self.root)
-            stdlib = _trusted_path(Path(sysconfig.get_path("stdlib")), self.root)
-            _trusted_path(SOURCE_DIR, self.root)
+            python = _trusted_path(Path(sys.executable), self.source)
+            stdlib = _trusted_path(Path(sysconfig.get_path("stdlib")), self.source)
+            _trusted_path(SOURCE_DIR, self.source)
+
             self._private = TemporaryDirectory(prefix="harness-srt-", dir="/private/tmp")
             private = Path(self._private.name)
-            _trusted_path(private, self.root)
+            _trusted_path(private, self.source)
             env = worker_environment(private)
             settings = private / "settings.json"
-            settings.write_text(json.dumps(sandbox_settings(self.root, python, stdlib)), encoding="utf-8")
 
             version = subprocess.run(
                 [*launcher, "--version"], cwd=private, env=env,
@@ -162,6 +161,11 @@ class SRTWorker:
             )
             if version.stdout.strip() != SRT_VERSION.encode("ascii"):
                 raise FileWorkerError(f"Sandboxed file tools require SRT version {SRT_VERSION}.")
+
+            log_path = self._log_mount.enter_context(read_only_log_path(self.source))
+            with open_log_root(log_path) as root:
+                mount, inode = root.mount, root.inode
+            settings.write_text(json.dumps(sandbox_settings(log_path, python, stdlib)), encoding="utf-8")
 
             self._process = subprocess.Popen(
                 [*launcher, "--settings", str(settings), "--", str(python),
@@ -173,7 +177,7 @@ class SRTWorker:
             os.set_blocking(self._process.stdin.fileno(), False)
             os.set_blocking(self._process.stdout.fileno(), False)
             ready = self._exchange({
-                "op": "open", "root": str(self.root), "settings": str(settings),
+                "op": "open", "root": str(log_path), "settings": str(settings),
                 "mount": mount, "inode": inode,
             }, START_TIMEOUT)
             if ready.keys() != {"ready"} or ready["ready"] is not True:
@@ -271,5 +275,8 @@ class SRTWorker:
                     with suppress(OSError):
                         process.stdout.close()
         finally:
-            if private is not None:
-                private.cleanup()
+            try:
+                self._log_mount.close()
+            finally:
+                if private is not None:
+                    private.cleanup()
