@@ -35,6 +35,10 @@ class SandboxWorkerTests(unittest.TestCase):
         self.worker = SRTWorker(self.root)
         self.addCleanup(self.worker.close)
 
+    def _worker_temporary_directory(self, *, prefix, **_ignored):
+        # Use the test host's scratch space while simulating macOS startup.
+        return tempfile.TemporaryDirectory(prefix=prefix, dir=self.root.parent)
+
     def test_constructor_does_not_require_srt_or_a_read_only_mount(self):
         self.assertIsNone(self.worker._process)
         self.assertIsNone(self.worker._private)
@@ -99,6 +103,7 @@ class SandboxWorkerTests(unittest.TestCase):
 
                 with (
                     patch("file_sandbox.sys.platform", "darwin"),
+                    patch("file_sandbox.TemporaryDirectory", side_effect=self._worker_temporary_directory),
                     patch("file_sandbox.find_srt", return_value=Path("/trusted/srt")),
                     patch("file_sandbox.which", return_value="/trusted/node"),
                     patch("file_sandbox._trusted_path", side_effect=lambda path, _root: path),
@@ -218,6 +223,7 @@ class SandboxWorkerTests(unittest.TestCase):
             with (
                 self.subTest(search_dir=search_dir),
                 patch("file_sandbox.sys.platform", "darwin"),
+                patch("file_sandbox.TemporaryDirectory", side_effect=self._worker_temporary_directory),
                 patch("file_sandbox.TRUSTED_PATH", str(search_dir)),
                 patch("file_sandbox.find_srt", return_value=Path("/trusted/srt")),
                 patch.object(Path, "resolve", autospec=True, side_effect=resolve),
