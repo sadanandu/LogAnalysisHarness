@@ -1,6 +1,5 @@
 """Streaming clients for the OpenAI and Claude APIs."""
 
-import json
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
@@ -9,7 +8,7 @@ import anthropic
 import openai
 
 from phoenix_tracer import mark_failed, set_span_value, trace_span
-from tools import ReadResult, read
+from tool_dispatch import READ_INPUT_SCHEMA, READ_TOOL, ReadFile, ToolTurn
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -17,24 +16,6 @@ if TYPE_CHECKING:
 Message = dict[str, str]
 # this includes output + thinking tokens so for 30kb files this needs to be higher 
 MAX_TOKENS = 8192
-MAX_READ_CALLS = 10
-
-READ_TOOL = {
-    "name": "read",
-    "description": (
-        "Read up to 30 KiB of a user-selected file. "
-        "Use next_offset to read the next page. A null next_offset means end of file."
-    ),
-}
-READ_INPUT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "path": {"type": "string", "description": "The path to the user-selected file."},
-        "offset": {"type": "integer", "minimum": 0, "description": "Byte offset, starting at zero."},
-    },
-    "required": ["path"],
-    "additionalProperties": False,
-}
 
 
 class APIKeyRejectedError(RuntimeError):
@@ -96,50 +77,6 @@ def _model_trace_items(items: list) -> list[dict]:
     return captured
 
 
-def _run_read(name: str, arguments: object) -> tuple[str, bool]:
-    """Return serialized tool output and whether it represents an error."""
-    with trace_span(
-        "TOOL: read", "TOOL", {"tool.name": "read", "harness.tool.outcome": "failed"}, input_value=arguments
-    ) as span:
-        try:
-            #print(f"Tool call: {name}({arguments})", flush=True)
-            if name != READ_TOOL["name"]:
-                raise ValueError("Unknown tool.")
-            if isinstance(arguments, str):
-                arguments = json.loads(arguments)
-                set_span_value(span, "input", arguments)
-            if not isinstance(arguments, dict) or arguments.keys() - {"path", "offset"}:
-                raise ValueError("Provide a path and an optional byte offset.")
-            path = arguments.get("path")
-            offset = arguments.get("offset", 0)
-            #print(f"Reading file {path} at offset {offset}", flush=True)
-            if not isinstance(path, str) or not path or type(offset) is not int or offset < 0:
-                raise ValueError("Provide a file path and a nonnegative integer offset.")
-            if span is not None:
-                span.set_attribute("harness.tool.offset", offset)
-            result = read(path, offset)
-            output = json.dumps(result)
-            if span is not None:
-                set_span_value(span, "output", result)
-                if result["next_offset"] is not None:
-                    span.set_attribute("harness.tool.next_offset", result["next_offset"])
-                span.set_attribute("harness.tool.outcome", "completed")
-            return output, False
-        except json.JSONDecodeError:
-            error = "Invalid JSON arguments."
-        except ValueError as exc:
-            error = str(exc)
-        except FileNotFoundError as exc:
-            error = f"File not found: {exc.filename}"
-        except OSError:
-            error = "Could not read the selected file."
-        result = {"error": error}
-        if span is not None:
-            mark_failed(span)
-            set_span_value(span, "output", result)
-        return json.dumps(result), True
-
-
 AnswerStream = Generator[Union[str, TokenUsage], None, None]
 
 
@@ -148,18 +85,19 @@ class OpenAIClient:
 
     model = "gpt-5.4-mini"
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, *, read_file: Optional[ReadFile] = None):
         """Create the OpenAI SDK client with a 60-second timeout and no retries."""
+        self.read_file = read_file
         self.client = openai.OpenAI(
             api_key=api_key,
             timeout=60.0,
             max_retries=0,
         )
 
-    def stream_answer(self, messages: list[Message]) -> AnswerStream:
+    def stream_answer(self, messages: list[Message], *, read_file: Optional[ReadFile] = None) -> AnswerStream:
         """Stream OpenAI answer text, handle file-read calls, and yield total token usage."""
         request_items = list(messages)
-        calls_left = MAX_READ_CALLS
+        tools = ToolTurn(self.read_file if read_file is None else read_file)
         total = TokenUsage(0, 0, 0)
         options = {
             "tools": [{"type": "function", **READ_TOOL, "parameters": READ_INPUT_SCHEMA, "strict": False}],
@@ -171,7 +109,7 @@ class OpenAIClient:
             has_text = False
             while True:
                 previous_block = None
-                if calls_left <= 0:
+                if tools.exhausted:
                     options["tool_choice"] = "none"
                 response = None
                 outcome = "completed"
@@ -233,16 +171,13 @@ class OpenAIClient:
                         _record_milestone(span, milestones, "tool.requested")
                 if not calls:
                     break
-                if calls_left <= 0:
-                    raise RuntimeError("OpenAI returned tool calls while tools were disabled.")
                 if len(calls) != 1:
                     raise RuntimeError("OpenAI returned more than one tool call in a single turn.")
 
                 call = calls[0]
-                output, _ = _run_read(call.name, call.arguments)
+                output, _ = tools.run(call.name, call.arguments)
                 request_items.extend(response.output)
                 request_items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
-                calls_left -= 1
         except openai.AuthenticationError:
             raise APIKeyRejectedError("The model API rejected the API key (HTTP 401).") from None
 
@@ -254,8 +189,9 @@ class ClaudeClient:
 
     model = "claude-haiku-5-5"
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, *, read_file: Optional[ReadFile] = None):
         """Create the Anthropic SDK client with an auth token, timeout, and no retries."""
+        self.read_file = read_file
         self.client = anthropic.Anthropic(
             auth_token=api_key,
             timeout=60.0,
@@ -270,7 +206,7 @@ class ClaudeClient:
                 return "I cannot answer that question because it contains sensitive information."
         return message
 
-    def stream_answer(self, messages: list[Message]) -> AnswerStream:
+    def stream_answer(self, messages: list[Message], *, read_file: Optional[ReadFile] = None) -> AnswerStream:
         """Stream Claude answer text, handle file-read calls, and yield total token usage."""
         system_prompt: Union[str, anthropic.Omit] = anthropic.omit
         if messages and messages[0]["role"] == "system":
@@ -279,7 +215,7 @@ class ClaudeClient:
 
         request_messages = list(messages)
         total = TokenUsage(0, 0, 0)
-        calls_left = MAX_READ_CALLS
+        tools = ToolTurn(self.read_file if read_file is None else read_file)
 
         options = {
             "tools": [{**READ_TOOL, "input_schema": READ_INPUT_SCHEMA}],
@@ -288,7 +224,7 @@ class ClaudeClient:
         has_text_block = False
         try:
             while True:
-                if calls_left <= 0:
+                if tools.exhausted:
                     options["tool_choice"] = {"type": "none"}
                 response = None
                 with trace_span(
@@ -360,33 +296,20 @@ class ClaudeClient:
                     if span is not None:
                         set_span_value(span, "output", _model_trace_items(response.content))
                         span.set_attribute("harness.model.outcome", "incomplete" if reached_token_limit else "completed")
-                    if not reached_token_limit and calls_left > 0:
+                    if not reached_token_limit:
                         calls = [block for block in response.content if block.type == "tool_use"]
                         if calls:
                             _record_milestone(span, milestones, "tool.requested")
                 if reached_token_limit:
                     yield "Maximum tokens reached.\n"
                     break
-                if calls_left <= 0:
-                    msg =  "Maximum tool calls reached.\n"
-                    yield msg
-                    result = {
-                        "type": "tool_result",
-                        "tool_use_id": None,
-                        "content": msg,
-                        "is_error": True,
-                    }
-                    request_messages.extend([
-                        {"role": "assistant", "content": response.content},
-                        {"role": "user", "content": [result]},
-                    ])                    
-                    continue
-                #print("Calls:", calls, flush=True)
                 if calls:
+                    if len(calls) != 1:
+                        raise RuntimeError("Claude returned more than one tool call in a single turn.")
                     # The SDK has assembled input_json_delta events into the tool's input.
                     call = calls[0]
                     yield f"\nTool call: {call.name}({call.input})\n"
-                    output, is_error = _run_read(call.name, call.input)
+                    output, is_error = tools.run(call.name, call.input)
                     result = {
                         "type": "tool_result",
                         "tool_use_id": call.id,
@@ -398,8 +321,7 @@ class ClaudeClient:
                         {"role": "assistant", "content": response.content},
                         {"role": "user", "content": [result]},
                     ])
-                    calls_left -= 1
-                if response.stop_reason == "end_turn":
+                if not calls:
                     break
 
         except anthropic.AuthenticationError:

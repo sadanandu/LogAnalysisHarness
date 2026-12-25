@@ -2,7 +2,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, codex/srt-read-tool]
 permissions:
   contents: read
 jobs:
@@ -17,3 +17,18 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests/unittests
       - run: python -m unittest discover -s tests/harness
+
+  macos-sandbox:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - run: npm install --prefix "$RUNNER_TEMP/log-analysis-srt" @anthropic-ai/sandbox-runtime@0.0.84
+      - run: python -m unittest discover -s tests/harness -p test_sandbox_live.py -v
+        env:
+          LOG_ANALYSIS_LIVE_SANDBOX: "1"
+          LOG_ANALYSIS_SRT: ${{ runner.temp }}/log-analysis-srt/node_modules/.bin/srt

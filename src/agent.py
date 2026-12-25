@@ -2,25 +2,41 @@
 
 import argparse
 import json
+import re
+import stat
 import sys
 import warnings
 from ast import literal_eval
-from collections.abc import Callable
 from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict, dataclass, field
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import NoReturn, Optional, TextIO
+from typing import NoReturn, Optional, Protocol, TextIO
 
+from file_sandbox import SRTWorker
 from phoenix_tracer import configure_tracing, mark_failed, set_span_value, trace_span
 from providers import APIKeyRejectedError, AnswerStream, ClaudeClient, Message, OpenAIClient, TokenUsage
 from session_store import Exchange, append_turn, harness_home, open_session_file
+from tool_dispatch import ReadFile
+from tools import open_log_source
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CLIENTS = {"openai": OpenAIClient, "claude": ClaudeClient}
 READ_CALL_PREFIX = "Tool call: read("
 TOOL_OUTPUT_PREFIX = "Tool output: "
+ABSOLUTE_PATH = re.compile(
+    r"""
+    (?<![^\s(\[<{=:"'`])
+    (?:
+        (?P<url>[a-zA-Z][a-zA-Z\d+.-]*://[^\s"'`<>]+)
+        | (?P<quote>['"`])(?P<quoted>/[^\r\n]*?)(?P=quote)
+        | (?P<unclosed>['"`]/)
+        | (?P<bare>/(?:\\[ \t]|[^\s"'`])*)
+    )
+    """,
+    re.VERBOSE,
+)
 
 
 @dataclass(frozen=True)
@@ -55,17 +71,55 @@ def _read_finished(event: str) -> bool:
     return isinstance(result, dict) and ("error" in result or result.get("next_offset") is None)
 
 
+def _select_log_input(question: str, launch_dir: Path) -> tuple[Path, str]:
+    """Select one POSIX path from the question and describe its scope to the model."""
+    paths = set()
+    for match in ABSOLUTE_PATH.finditer(question):
+        if match["url"] is not None:
+            continue
+        if match["unclosed"] is not None:
+            raise RuntimeError("Close the quotes around the absolute log path.")
+        path = match["quoted"] or match["bare"]
+        if ".." in path.split("/") or "\0" in path:
+            raise RuntimeError("Use an absolute log path without parent traversal.")
+        if match["bare"] is not None:
+            path = re.sub(r"\\([ \t])", r"\1", path.rstrip(".,;:!?)]}>"))
+        paths.add(Path(path))
+    if len(paths) > 1:
+        raise RuntimeError("Use one absolute log path per question. Give the shared directory for multiple files.")
+    if not paths:
+        return launch_dir, "File paths for this question are relative to the launch directory."
+
+    source = paths.pop()
+    try:
+        with open_log_source(source) as (_, info):
+            directory = stat.S_ISDIR(info.st_mode)
+    except OSError as error:
+        raise RuntimeError("Select an existing absolute log file or directory without symbolic links.") from error
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
+    if directory:
+        return source, "The absolute path in this question names the log directory. Use paths relative to it."
+    return source, "The absolute path in this question names a single file. Read it using only its basename."
+
+
+class StreamAnswer(Protocol):
+    def __call__(self, messages: list[Message], *, read_file: ReadFile) -> AnswerStream:
+        ...
+
+
 def run_qna(
-    stream_answer: Callable[[list[Message]], AnswerStream],
+    stream_answer: StreamAnswer,
     session_file: TextIO,
     exchanges: list[Exchange],
+    launch_dir: Path,
 ) -> NoReturn:
     """Prompt for questions until interrupted or the API rejects the key.
 
     Start with the system prompt and keep completed exchanges for follow-ups.
     """
     system_prompt = Path(__file__).resolve().with_name("SYSTEM_PROMPT").read_text(encoding="utf-8")
-    messages: list[Message] = [{"role": "system", "content": system_prompt}]
+    messages: list[Message] = []
     for question, response in exchanges:
         messages.extend([{"role": "user", "content": question}, {"role": "assistant", "content": response}])
     round_number = len(exchanges) + 1
@@ -86,21 +140,30 @@ def run_qna(
         status = "failed"
         with trace_span("AGENT: Q&A turn", "AGENT", {"harness.turn.number": round_number}, input_value=question) as span:
             try:
+                with trace_span("CHAIN: Select log input", "CHAIN") as selection_span:
+                    source, scope = _select_log_input(question, launch_dir)
+                    set_span_value(selection_span, "output", {"source": str(source), "scope": scope})
                 with trace_span(
                     "CHAIN: Load context",
                     "CHAIN",
-                    {"harness.context.message_count": len(messages) + 1},
-                    input_value={"previous_message_count": len(messages), "question": question},
+                    {"harness.context.message_count": len(messages) + 2},
+                    input_value={"previous_message_count": len(messages) + 1, "question": question},
                 ) as context_span:
-                    request_messages = messages + [user_message]
+                    request_messages = [
+                        {"role": "system", "content": system_prompt + "\n\n" + scope},
+                        *messages,
+                        user_message,
+                    ]
                     set_span_value(context_span, "output", request_messages)
                 try:
-                    with closing(stream_answer(request_messages)) as stream:
+                    with closing(SRTWorker(source)) as worker, closing(
+                        stream_answer(request_messages, read_file=worker.read)
+                    ) as stream:
                         for event in stream:
                             # events received from the provider are either TokenUsage objects or strings
                             # strings are either "Thinking...\n", "\nTool call: read(...)", or "\nTool output: {...}"
                             # TokenUsage objects are received at the end of the stream and contain the input and output token counts
-                            
+
                             if isinstance(event, TokenUsage):
                                 usage = event
                                 break
@@ -159,7 +222,7 @@ def run_qna(
                 print(f"Error: {error}", file=sys.stderr)
                 continue
             except Exception as error:
-                print(f"Error: Could not get a model reply ({type(error).__name__}).", file=sys.stderr)
+                print(f"Error: Could not get a model reply ({type(error).__name__}): {error}", file=sys.stderr)
                 continue
             finally:
                 try:
@@ -268,6 +331,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="send spans, including their inputs and outputs, to Phoenix")
     args = parser.parse_args(argv)
     try:
+        launch_dir = Path.cwd()
         config_file = harness_home() / "config.json"
         settings = None if args.configure else load_model_settings(config_file)
         if settings is None:
@@ -289,7 +353,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             client = CLIENTS[settings.provider](settings.api_key)
             client.model = settings.model
             print(f"Model: {client.model}")
-            run_qna(client.stream_answer, session_file, exchanges)
+            run_qna(client.stream_answer, session_file, exchanges, launch_dir)
     except APIKeyRejectedError as error:
         print(f"Error: {error} Run with --configure to update the saved key.", file=sys.stderr)
         return 1
