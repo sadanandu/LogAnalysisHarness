@@ -222,7 +222,7 @@ def run_qna(
                 print(f"Error: {error}", file=sys.stderr)
                 continue
             except Exception as error:
-                print(f"Error: Could not get a model reply ({type(error).__name__}).", file=sys.stderr)
+                print(f"Error: Could not get a model reply ({type(error).__name__}): {error}", file=sys.stderr)
                 continue
             finally:
                 try:

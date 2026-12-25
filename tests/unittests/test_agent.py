@@ -11,6 +11,8 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
+from anthropic import BadRequestError
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import agent  # noqa: E402
@@ -316,6 +318,40 @@ class LogInputSessionTests(unittest.TestCase):
             turns = [json.loads(line) for line in transcript.getvalue().splitlines()]
             self.assertEqual([turn["question"] for turn in turns], questions)
             self.assertEqual([turn["status"] for turn in turns], ["completed", "failed", "completed", "completed"])
+
+    def test_anthropic_billing_error_is_reported_and_the_session_continues(self):
+        message = (
+            "Your credit balance is too low to access the Anthropic API. "
+            "Please go to Plans & Billing to upgrade or purchase credits."
+        )
+        body = {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+        error = BadRequestError(
+            f"Error code: 400 - {body}", response=Mock(status_code=400, headers={}), body=body,
+        )
+
+        def reply(messages, *, read_file):
+            if messages[-1]["content"] == "Analyze run.log":
+                raise error
+            yield "Done."
+            yield agent.TokenUsage(1, 2, 3)
+
+        transcript = StringIO()
+        with (
+            patch("agent.SRTWorker"),
+            patch("builtins.input", side_effect=["Analyze run.log", "Try again", EOFError]),
+            patch("sys.stderr", new_callable=StringIO) as stderr,
+            patch("sys.stdout", new_callable=StringIO),
+        ):
+            with self.assertRaises(EOFError):
+                agent.run_qna(reply, transcript, [], Path("/example/launch"))
+
+        self.assertIn("BadRequestError", stderr.getvalue())
+        self.assertIn("Error code: 400", stderr.getvalue())
+        self.assertIn(message, stderr.getvalue())
+        turns = [json.loads(line) for line in transcript.getvalue().splitlines()]
+        self.assertEqual([(turn["status"], turn["response"]) for turn in turns], [
+            ("failed", None), ("completed", "Done."),
+        ])
 
     def test_interrupted_stream_closes_the_worker_and_records_the_attempt(self):
         transcript = StringIO()
