@@ -309,7 +309,10 @@ class ClaudeClient:
                     ) as stream:
                         for event in stream:
                             #print(event, flush=True)
-
+                            # events recevied from provider are actual events specific to provider 
+                            # they can be provider specific but after processing them the events/strings that we 
+                            # emit to agent need to be uniform across providers. So we need to process them and emit uniform events/strings to agent.
+                            # llm as judge should run at this level, rather than at harness level
                             if event.type == "content_block_start":
                                 block = event.content_block
                                 if block.type == "text":

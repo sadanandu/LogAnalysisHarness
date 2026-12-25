@@ -3,14 +3,16 @@
 import json
 import os
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional, Union
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Optional, TypedDict, Union
 from uuid import uuid4
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span, Tracer
+
+    from providers import ClaudeClient
 
 
 @dataclass(frozen=True)
@@ -105,3 +107,40 @@ def trace_span(
         except Exception:
             mark_failed(span)
             raise
+
+
+class ClaudeCallResult(TypedDict):
+    trace_id: str
+    events: list[str]
+    usage: Optional[dict[str, Optional[int]]]
+
+
+def trace_claude_call(client: "ClaudeClient", user_message: str) -> ClaudeCallResult:
+    """Trace one Claude adapter call and return its emitted events for evaluation.
+
+    The message and events are exported to the configured Phoenix project.
+    Usage is None if the stream ends without a terminal TokenUsage event.
+    """
+    from providers import TokenUsage
+
+    messages = [{"role": "user", "content": user_message}]
+    with configure_tracing("claude", client.model):
+        with trace_span("Claude call", "CHAIN", input_value=user_message) as span:
+            assert span is not None
+            result: ClaudeCallResult = {
+                "trace_id": f"{span.get_span_context().trace_id:032x}",
+                "events": [],
+                "usage": None,
+            }
+            try:
+                with closing(client.stream_answer(messages)) as stream:
+                    for event in stream:
+                        if isinstance(event, TokenUsage):
+                            result["usage"] = asdict(event)
+                        else:
+                            result["events"].append(event)
+                if result["usage"] is None:
+                    mark_failed(span)
+            finally:
+                set_span_value(span, "output", result)
+    return result

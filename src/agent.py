@@ -97,6 +97,10 @@ def run_qna(
                 try:
                     with closing(stream_answer(request_messages)) as stream:
                         for event in stream:
+                            # events received from the provider are either TokenUsage objects or strings
+                            # strings are either "Thinking...\n", "\nTool call: read(...)", or "\nTool output: {...}"
+                            # TokenUsage objects are received at the end of the stream and contain the input and output token counts
+                            
                             if isinstance(event, TokenUsage):
                                 usage = event
                                 break
