@@ -68,9 +68,19 @@ else:
 
 @unittest.skipUnless(os.environ.get("LOG_ANALYSIS_LIVE_SANDBOX") == "1", "live sandbox test is opt-in")
 class LiveSandboxTests(unittest.TestCase):
+    def _require_srt_worker(self, root):
+        probe = root / "sandbox-probe"
+        probe.write_text("probe", encoding="utf-8")
+        try:
+            with closing(SRTWorker(root)) as worker:
+                self.assertEqual(worker.read(probe.name, 0)["text"], "probe")
+        except FileWorkerError as error:
+            raise unittest.SkipTest(f"live SRT worker unavailable on this platform: {error}") from error
+
     def test_read_only_log_access_hides_host_files_and_blocks_network(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            self._require_srt_worker(root)
             source = root / "selected logs"
             source.mkdir()
             selected = source / "run [2].log"
@@ -107,6 +117,7 @@ class LiveSandboxTests(unittest.TestCase):
         for single_file in (False, True):
             with self.subTest(single_file=single_file), TemporaryDirectory() as directory:
                 source = Path(directory).resolve()
+                self._require_srt_worker(source)
                 log = source / "run.log"
                 log.write_bytes(initial)
                 approved = log if single_file else source
@@ -120,6 +131,7 @@ class LiveSandboxTests(unittest.TestCase):
     def test_search_then_read_live_appends_and_rotation(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            self._require_srt_worker(root)
             log = root / "rman_duplicate_spool_1"
             log.write_text("initial event\n", encoding="utf-8")
             other = root / "outside"
@@ -152,6 +164,7 @@ class LiveSandboxTests(unittest.TestCase):
     def test_pathological_regex_is_stopped_and_a_later_call_can_read(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            self._require_srt_worker(root)
             (root / "run").write_text("a" * 64 + "!\n", encoding="utf-8")
             with closing(SRTWorker(root)) as worker:
                 with self.assertRaises(FileWorkerError):

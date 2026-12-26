@@ -244,6 +244,7 @@ class SRTWorker:
         self.source = source
         self.identity = identity
         self._process: Optional[subprocess.Popen] = None
+        self._worker_stderr: bytearray = bytearray()
         self._private: Optional[TemporaryDirectory] = None
         self._sandbox_launch: Optional[tuple[list[str], dict]] = None
         self._monitored_pid: Optional[int] = None
@@ -310,12 +311,30 @@ class SRTWorker:
         return self._sandbox_launch
 
     def _launch(self, command: list[str], private: Path) -> None:
+        self._worker_stderr.clear()
         self._process = subprocess.Popen(
             command,
             cwd=private, env=worker_environment(private), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, shell=False, close_fds=True, start_new_session=True,
+            stderr=subprocess.PIPE, shell=False, close_fds=True, start_new_session=True,
             bufsize=0,
         )
+        os.set_blocking(self._process.stderr.fileno(), False)
+
+    def _capture_worker_stderr(self) -> str:
+        assert self._process is not None
+        assert self._process.stderr is not None
+        try:
+            while len(self._worker_stderr) < 16384:
+                chunk = os.read(self._process.stderr.fileno(), 4096)
+                if not chunk:
+                    break
+                self._worker_stderr.extend(chunk)
+        except BlockingIOError:
+            pass
+        except OSError:
+            pass
+        text = self._worker_stderr.decode("utf-8", "replace").strip()
+        return text[-16384:]
 
     def _check_identity(self) -> None:
         if self.identity is None:
@@ -388,7 +407,11 @@ class SRTWorker:
             except BlockingIOError:
                 continue
             if not chunk:
-                raise FileWorkerError("The SRT worker exited before returning a result.")
+                detail = self._capture_worker_stderr()
+                message = "The SRT worker exited before returning a result."
+                if detail:
+                    message += f"\nSRT stderr: {detail}"
+                raise FileWorkerError(message)
             response.extend(chunk)
         if self._monitored_pid is not None:
             _check_darwin_memory(self._monitored_pid)
@@ -503,6 +526,9 @@ class SRTWorker:
         finally:
             with suppress(OSError):
                 process.stdout.close()
+            with suppress(OSError):
+                if process.stderr is not None:
+                    process.stderr.close()
 
     def close(self) -> None:
         private, self._private = self._private, None
