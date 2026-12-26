@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 from typing import Optional, TextIO
 
 Exchange = tuple[str, str]
+SESSION_VERSION = 2
 
 
 def harness_home() -> Path:
@@ -23,26 +24,26 @@ def harness_home() -> Path:
 
 @contextmanager
 def open_session_file(
-    resume_path: Optional[Path] = None, *, working_dir: Optional[Path] = None
+    resume_path: Optional[Path] = None, *, logs_root: Optional[Path] = None
 ) -> Iterator[tuple[TextIO, list[Exchange]]]:
     """Restore completed exchanges and publish a new owner-only transcript."""
     started_at = datetime.now(timezone.utc)
     filename_timestamp = started_at.strftime("%Y%m%dT%H%M%S.%fZ")
-    if working_dir is None:
-        working_dir = Path.cwd().resolve()
-    directory_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", working_dir.name or "root")
+    if logs_root is None:
+        logs_root = Path.cwd().resolve()
+    directory_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", logs_root.name or "root")
     directory_name = directory_name.strip("_")[:80] or "directory"
-    directory_digest = sha256(os.fsencode(working_dir)).hexdigest()[:16]
+    directory_digest = sha256(os.fsencode(logs_root)).hexdigest()[:16]
 
     storage_dir = harness_home()
     sessions_dir = storage_dir / "sessions"
     if resume_path is None:
-        exchanges = _latest_exchanges(sessions_dir, working_dir, directory_digest)
+        exchanges = _latest_exchanges(sessions_dir, logs_root, directory_digest)
     else:
         resume_path = resume_path.expanduser()
-        exchanges = _read_exchanges(resume_path, working_dir)
+        exchanges = _read_exchanges(resume_path, logs_root)
         if exchanges is None:
-            raise RuntimeError(f"Session file {resume_path} has no session header for {working_dir}.")
+            raise RuntimeError(f"Session file {resume_path} has no session header for {logs_root}.")
 
     storage_dir.mkdir(mode=0o700, exist_ok=True)
     sessions_dir.mkdir(mode=0o700, exist_ok=True)
@@ -50,7 +51,8 @@ def open_session_file(
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=sessions_dir) as staged_file:
         _write_record(staged_file, {
             "type": "session",
-            "working_directory": str(working_dir),
+            "version": SESSION_VERSION,
+            "logs_root": str(logs_root),
             "started_at": started_at.isoformat(),
         })
         for question, response in exchanges:
@@ -72,7 +74,7 @@ def open_session_file(
         yield session_file, exchanges
 
 
-def _latest_exchanges(sessions_dir: Path, working_dir: Path, directory_digest: str) -> list[Exchange]:
+def _latest_exchanges(sessions_dir: Path, logs_root: Path, directory_digest: str) -> list[Exchange]:
     """Read the latest launch for this directory in filename timestamp order."""
     separator = f"--{directory_digest}--"
     candidates = []
@@ -83,7 +85,7 @@ def _latest_exchanges(sessions_dir: Path, working_dir: Path, directory_digest: s
 
     for _, _, path in sorted(candidates, reverse=True):
         try:
-            exchanges = _read_exchanges(path, working_dir)
+            exchanges = _read_exchanges(path, logs_root)
         except FileNotFoundError:
             continue
         if exchanges is not None:
@@ -91,7 +93,7 @@ def _latest_exchanges(sessions_dir: Path, working_dir: Path, directory_digest: s
     return []
 
 
-def _read_exchanges(path: Path, working_dir: Path) -> Optional[list[Exchange]]:
+def _read_exchanges(path: Path, logs_root: Path) -> Optional[list[Exchange]]:
     """Read completed turns from a transcript for the given directory."""
     with path.open("rb") as session_file:
         header_line = session_file.readline()
@@ -101,9 +103,9 @@ def _read_exchanges(path: Path, working_dir: Path) -> Optional[list[Exchange]]:
         header = _read_record(path, 1, header_line)
         if header is None:
             return None
-        if header.get("type") != "session" or not isinstance(header.get("working_directory"), str):
+        if header.get("type") != "session":
             raise RuntimeError(f"Invalid session header in {path}.")
-        if header["working_directory"] != str(working_dir):
+        if header.get("version") != SESSION_VERSION or header.get("logs_root") != str(logs_root):
             return None
 
         exchanges = []
@@ -145,7 +147,7 @@ def append_turn(session_file: TextIO, question: str, response: Optional[str], st
     })
 
 
-def _write_record(session_file: TextIO, record: dict[str, Optional[str]]) -> None:
+def _write_record(session_file: TextIO, record: dict[str, str | int | None]) -> None:
     """Write and flush a JSONL record, including the file name in write errors."""
     try:
         session_file.write(json.dumps(record) + "\n")

@@ -8,7 +8,7 @@ import anthropic
 import openai
 
 from phoenix_tracer import mark_failed, set_span_value, trace_span
-from tool_dispatch import READ_INPUT_SCHEMA, READ_TOOL, ReadFile, ToolTurn
+from tool_dispatch import FILE_TOOLS, READ_INPUT_SCHEMA, READ_TOOL, ObserveToolResult, ReadFile, SearchLogs, ToolTurn
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -94,13 +94,17 @@ class OpenAIClient:
             max_retries=0,
         )
 
-    def stream_answer(self, messages: list[Message], *, read_file: Optional[ReadFile] = None) -> AnswerStream:
+    def stream_answer(
+        self, messages: list[Message], *, read_file: Optional[ReadFile] = None,
+        search_logs: Optional[SearchLogs] = None, on_tool_result: Optional[ObserveToolResult] = None,
+    ) -> AnswerStream:
         """Stream OpenAI answer text, handle file-read calls, and yield total token usage."""
         request_items = list(messages)
-        tools = ToolTurn(self.read_file if read_file is None else read_file)
+        tools = ToolTurn(self.read_file if read_file is None else read_file,
+                         search_logs=search_logs, on_tool_result=on_tool_result)
         total = TokenUsage(0, 0, 0)
         options = {
-            "tools": [{"type": "function", **READ_TOOL, "parameters": READ_INPUT_SCHEMA, "strict": False}],
+            "tools": [{"type": "function", **tool, "parameters": schema, "strict": False} for tool, schema in (FILE_TOOLS if search_logs else FILE_TOOLS[:1])],
             "include": ["reasoning.encrypted_content"],
             "parallel_tool_calls": False,
         }
@@ -206,7 +210,10 @@ class ClaudeClient:
                 return "I cannot answer that question because it contains sensitive information."
         return message
 
-    def stream_answer(self, messages: list[Message], *, read_file: Optional[ReadFile] = None) -> AnswerStream:
+    def stream_answer(
+        self, messages: list[Message], *, read_file: Optional[ReadFile] = None,
+        search_logs: Optional[SearchLogs] = None, on_tool_result: Optional[ObserveToolResult] = None,
+    ) -> AnswerStream:
         """Stream Claude answer text, handle file-read calls, and yield total token usage."""
         system_prompt: Union[str, anthropic.Omit] = anthropic.omit
         if messages and messages[0]["role"] == "system":
@@ -215,10 +222,11 @@ class ClaudeClient:
 
         request_messages = list(messages)
         total = TokenUsage(0, 0, 0)
-        tools = ToolTurn(self.read_file if read_file is None else read_file)
+        tools = ToolTurn(self.read_file if read_file is None else read_file,
+                         search_logs=search_logs, on_tool_result=on_tool_result)
 
         options = {
-            "tools": [{**READ_TOOL, "input_schema": READ_INPUT_SCHEMA}],
+            "tools": [{**tool, "input_schema": schema} for tool, schema in (FILE_TOOLS if search_logs else FILE_TOOLS[:1])],
             "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
         }
         has_text_block = False

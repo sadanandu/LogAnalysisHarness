@@ -3,6 +3,7 @@
 import ctypes
 import json
 import os
+import platform
 import select
 import signal
 import stat
@@ -19,14 +20,19 @@ from typing import Optional
 
 from file_worker import MEMORY_BYTES
 from phoenix_tracer import trace_span
-from tools import MAX_OFFSET, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ReadResult, open_log_source
+from tools import (
+    MAX_OFFSET, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, SEARCH_MAX_EXCERPT_BYTES, SEARCH_MAX_HITS,
+    SEARCH_MAX_RESPONSE_BYTES, ReadResult, SearchResult, open_log_source, path_parts,
+)
 
 
 SRT_VERSION = "0.0.84"
+ROOT_CHANGED = "The approved log root moved or changed. Restart with --logs-root."
 START_TIMEOUT = 10.0
 CALL_TIMEOUT = 5.0
 MEMORY_CHECK_SECONDS = 0.01
 SRT_PATH_ENV = "LOG_ANALYSIS_SRT"
+NODE_PATH_ENV = "LOG_ANALYSIS_NODE"
 TRUSTED_PATH = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
 SOURCE_DIR = Path(__file__).resolve().parent
 # Load only these known files. The sandbox does not grant directory listing of src.
@@ -172,23 +178,35 @@ def _wait_ready(fd: int, deadline: float, *, writing: bool = False, monitored_pi
 class SRTWorker:
     """Pin the approved source and start a fresh sandbox process for each call."""
 
-    def __init__(self, source: Path):
+    def __init__(self, source: Path, *, identity: Optional[tuple[int, int]] = None):
         self.source = source
+        self.identity = identity
         self._process: Optional[subprocess.Popen] = None
         self._private: Optional[TemporaryDirectory] = None
-        self._mac_launch: Optional[tuple[list[str], dict]] = None
+        self._sandbox_launch: Optional[tuple[list[str], dict]] = None
         self._monitored_pid: Optional[int] = None
         self._pinned_source = ExitStack()
 
-    def _prepare_darwin(self, python: Path, stdlib: Path, private: Path) -> tuple[list[str], dict]:
-        if self._mac_launch is None:
+    def _prepare_srt(self, python: Path, stdlib: Path, private: Path) -> tuple[list[str], dict]:
+        if self._sandbox_launch is None:
             runtime = find_srt(self.source)
-            node_path = which("node", path=TRUSTED_PATH)
+            node_path = os.environ.get(NODE_PATH_ENV) or which("node", path=TRUSTED_PATH)
             if node_path is None:
                 raise FileWorkerError(
-                    "Install Node.js 22.12.0 or later in a standard macOS or Homebrew executable directory."
+                    "Install Node.js 22.12.0 or later or set LOG_ANALYSIS_NODE to its absolute path."
                 )
             node = _trusted_path(Path(node_path), self.source)
+            node_version = subprocess.run(
+                [str(node), "--version"], cwd=private, env=worker_environment(private),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                shell=False, close_fds=True, timeout=START_TIMEOUT, check=True,
+            ).stdout.strip().removeprefix(b"v")
+            try:
+                version_parts = tuple(int(part) for part in node_version.split(b"."))
+            except ValueError:
+                version_parts = ()
+            if len(version_parts) != 3 or version_parts < (22, 12, 0):
+                raise FileWorkerError("Sandboxed file tools require Node.js 22.12.0 or later.")
             launcher = [str(node), str(runtime)]
             settings = private / "settings.json"
 
@@ -200,55 +218,76 @@ class SRTWorker:
             if version.stdout.strip() != SRT_VERSION.encode("ascii"):
                 raise FileWorkerError(f"Sandboxed file tools require SRT version {SRT_VERSION}.")
 
-            _, info = self._pinned_source.enter_context(open_log_source(self.source))
+            source_fd, info = self._pinned_source.enter_context(open_log_source(self.source))
+            if self.identity is not None and (info.st_dev, info.st_ino) != self.identity:
+                raise FileWorkerError(ROOT_CHANGED)
             selected = self.source.name if stat.S_ISREG(info.st_mode) else None
-            settings.write_text(json.dumps(sandbox_settings(self.source, python, stdlib)), encoding="utf-8")
-            self._mac_launch = (
+            profile = sandbox_settings(self.source, python, stdlib)
+            init = {"op": "open", "backend": sys.platform, "root": str(self.source), "settings": str(settings),
+                    "device": info.st_dev, "inode": info.st_ino, "selected_file": selected}
+            if sys.platform == "linux":
+                from linux_sandbox import _reject_nested_mounts, linux_runtime_paths
+                if selected is None:
+                    _reject_nested_mounts(source_fd)
+                init["network_namespace"] = os.readlink("/proc/self/ns/net")
+                filesystem = profile["filesystem"]
+                allowed = linux_runtime_paths(python, stdlib, runtime) | {private}
+                filesystem["allowRead"] += [{"path": str(path), "literal": True} for path in sorted(allowed)]
+                filesystem["denyRead"] += [
+                    {"path": str(path), "literal": True}
+                    for path in (settings, Path("/sys"), stdlib / "dist-packages")
+                ]
+                # Do not allow an installation's global helper fallback.
+                profile["seccomp"] = {
+                    "applyPath": str(runtime.parent.parent / "vendor" / "seccomp" / "x64" / "apply-seccomp")
+                }
+            settings.write_text(json.dumps(profile), encoding="utf-8")
+            self._sandbox_launch = (
                 [*launcher, "--settings", str(settings), "--", str(python),
-                 "-I", "-S", "-B", "-c", WORKER_CODE, str(SOURCE_DIR)],
-                {"op": "open", "backend": "darwin", "root": str(self.source), "settings": str(settings),
-                 "device": info.st_dev, "inode": info.st_ino, "selected_file": selected},
+                 "-I", "-S", "-B", "-c", WORKER_CODE, str(SOURCE_DIR)], init,
             )
-        return self._mac_launch
+        return self._sandbox_launch
 
-    def _launch(self, command: list[str], private: Path, pass_fds: tuple[int, ...] = ()) -> None:
+    def _launch(self, command: list[str], private: Path) -> None:
         self._process = subprocess.Popen(
             command,
             cwd=private, env=worker_environment(private), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, shell=False, close_fds=True, start_new_session=True,
-            bufsize=0, pass_fds=pass_fds,
+            bufsize=0,
         )
 
+    def _check_identity(self) -> None:
+        if self.identity is None:
+            return
+        try:
+            with open_log_source(self.source) as (_, info):
+                if (info.st_dev, info.st_ino) == self.identity:
+                    return
+        except (OSError, ValueError):
+            pass
+        raise FileWorkerError(ROOT_CHANGED)
+
     def _start(self) -> None:
+        self._check_identity()
         with trace_span("CHAIN: Start file worker", "CHAIN", {
             "harness.srt.outcome": "failed", "harness.srt.platform": sys.platform
         }) as span:
-            if sys.platform != "darwin" and not sys.platform.startswith("linux"):
-                raise FileWorkerError("Sandboxed file tools require macOS or Linux.")
+            if sys.platform != "darwin" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+                raise FileWorkerError("Sandboxed file tools require macOS or Linux x86-64.")
             if self._private is None:
-                scratch = Path("/tmp")
-                if sys.platform == "darwin":
-                    scratch = Path("/private/tmp")
-                    # Keep the SRT settings outside the live readable source.
-                    scope = Path(str(self.source).casefold())
-                    if scratch.is_relative_to(scope):
-                        scratch = Path(gettempdir()).resolve(strict=True)
-                        if Path(str(scratch).casefold()).is_relative_to(scope):
-                            raise FileWorkerError("No worker settings directory is available outside the approved logs.")
+                scratch = Path("/private/tmp") if sys.platform == "darwin" else Path("/tmp")
+                # Keep the SRT settings outside the live readable source.
+                scope = Path(str(self.source).casefold())
+                if scratch.is_relative_to(scope):
+                    scratch = Path(gettempdir()).resolve(strict=True)
+                    if Path(str(scratch).casefold()).is_relative_to(scope):
+                        raise FileWorkerError("No worker settings directory is available outside the approved logs.")
                 self._private = TemporaryDirectory(prefix="harness-srt-", dir=scratch)
             private = Path(self._private.name)
-            # The installed interpreter and fixed worker files are trusted independently
-            # of the selected logs, including when the launch directory is this repository.
             python = Path(sys._base_executable).resolve(strict=True)
             stdlib = Path(sysconfig.get_path("stdlib")).resolve(strict=True)
-            if sys.platform == "darwin":
-                command, init = self._prepare_darwin(python, stdlib, private)
-                self._launch(command, private)
-            else:
-                from linux_sandbox import linux_worker_command
-
-                with linux_worker_command(self.source, python, stdlib, SOURCE_DIR, WORKER_CODE) as (command, fds, init):
-                    self._launch(command, private, fds)
+            command, init = self._prepare_srt(python, stdlib, private)
+            self._launch(command, private)
             os.set_blocking(self._process.stdin.fileno(), False)
             os.set_blocking(self._process.stdout.fileno(), False)
             ready = self._exchange(init, START_TIMEOUT)
@@ -301,20 +340,57 @@ class SRTWorker:
         return message
 
     def read(self, path: str, offset: int) -> ReadResult:
+        return self._request({"op": "read", "path": path, "offset": offset}, self._validate_read)
+
+    def search_logs(self, query: str, path: str) -> SearchResult:
+        return self._request({"op": "search_logs", "query": query, "path": path}, self._validate_search)
+
+    @staticmethod
+    def _validate_read(result: dict, request: dict) -> bool:
+        strings = {"header", "text", "footer"}
+        next_offset = result.get("next_offset")
+        valid_offset = next_offset is None or type(next_offset) is int and request["offset"] < next_offset <= MAX_OFFSET
+        return (result.keys() == strings | {"next_offset"} and valid_offset
+                and all(isinstance(result[key], str) for key in strings))
+
+    @staticmethod
+    def _validate_search(result: dict, request: dict) -> bool:
+        if result.keys() != {"matches", "complete", "skipped", "incomplete_reasons"}:
+            return False
+        matches, complete = result["matches"], result["complete"]
+        skipped, reasons = result["skipped"], result["incomplete_reasons"]
+        if not (isinstance(matches, list) and len(matches) <= SEARCH_MAX_HITS
+                and type(complete) is bool and isinstance(skipped, dict) and isinstance(reasons, list)
+                and complete == (not reasons)
+                and all(isinstance(reason, str) for reason in reasons)
+                and all(type(count) is int and count > 0 for count in skipped.values())):
+            return False
+        selected = path_parts(request["path"], allow_directory=True)
+        for hit in matches:
+            if not (isinstance(hit, dict) and hit.keys() == {"path", "line", "offset", "excerpt"}
+                    and type(hit["line"]) is int and hit["line"] > 0
+                    and type(hit["offset"]) is int and 0 <= hit["offset"] <= MAX_OFFSET
+                    and isinstance(hit["excerpt"], str)):
+                return False
+            try:
+                parts = path_parts(hit["path"])
+                if selected != parts[:len(selected)] or len(hit["excerpt"].encode("utf-8")) > SEARCH_MAX_EXCERPT_BYTES:
+                    return False
+            except ValueError:
+                return False
+        return len(json.dumps(result, separators=(",", ":"))) <= SEARCH_MAX_RESPONSE_BYTES
+
+    def _request(self, request: dict, validate) -> dict:
         starting = True
         try:
             self._start()
             starting = False
-            result = self._exchange({"op": "read", "path": path, "offset": offset}, CALL_TIMEOUT)
+            result = self._exchange(request, CALL_TIMEOUT)
             if result.keys() == {"error"} and isinstance(result["error"], str):
                 error = result["error"]
             else:
-                strings = {"header", "text", "footer"}
-                valid_strings = all(isinstance(result.get(key), str) for key in strings)
-                next_offset = result.get("next_offset")
-                valid_offset = next_offset is None or type(next_offset) is int and offset < next_offset <= MAX_OFFSET
-                if result.keys() != strings | {"next_offset"} or not valid_strings or not valid_offset:
-                    raise FileWorkerError("The SRT worker returned an invalid read result.")
+                if not validate(result, request):
+                    raise FileWorkerError(f"The SRT worker returned an invalid {request['op']} result.")
                 return result
         except (TimeoutError, subprocess.TimeoutExpired):
             self.close()
@@ -369,7 +445,7 @@ class SRTWorker:
 
     def close(self) -> None:
         private, self._private = self._private, None
-        self._mac_launch = None
+        self._sandbox_launch = None
         try:
             self._stop(force=True)
         finally:

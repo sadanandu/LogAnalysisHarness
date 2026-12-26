@@ -16,48 +16,51 @@ python3 -m pip install -r requirements.txt
 
 ### Analyze a log file or directory
 
-On macOS, file reads use Anthropic Sandbox Runtime (SRT) 0.0.84. Install Node.js
-22.12.0 or later in a standard macOS or Homebrew executable directory. Install
-SRT in a trusted location outside the log directory.
+File tools use Anthropic Sandbox Runtime (SRT) 0.0.84 on macOS and Linux x86-64.
+Install Node.js 22.12.0 or later and install SRT outside the log directory.
+On Linux, install Bubblewrap, socat, and ripgrep, and enable unprivileged user
+namespaces for Bubblewrap. Python requires a kernel that supports `statx` mount
+IDs on Linux.
 
 ```sh
 npm install --prefix "$HOME/.local/log-analysis-srt" @anthropic-ai/sandbox-runtime@0.0.84
 export LOG_ANALYSIS_SRT="$HOME/.local/log-analysis-srt/node_modules/.bin/srt"
 ```
 
-On x86-64 or ARM64 Linux, file reads use Bubblewrap 0.10 or later with user
-namespaces enabled. The worker starts from an empty read-only root, mounts the
-selected logs at `/logs`, and has no host network access. It loads the required
-Python runtime files separately. It requires `ldd` and a kernel with `statx`
-mount ID support.
+If Node is installed outside the usual system directories, set
+`LOG_ANALYSIS_NODE` to its absolute executable path.
 
-Launch the agent from any directory and enter the absolute log path in your
-question. Quote paths that contain spaces or punctuation. You can select one
-file or directory per question. Relative paths use the launch directory.
+Launch the CLI with the directory that contains the files you want to analyze.
+`--logs-root` accepts an absolute path or a path relative to the directory
+where you launch the CLI. Its default is the canonical launch directory.
 
 ```sh
-python3 /path/to/LogAnalysisHarness/src/agent.py
+python3 /path/to/LogAnalysisHarness/src/agent.py --logs-root "/path/to/restore logs"
 ```
 
 ```text
-In "/path/to/restore logs", compare jobs/run.log with jobs/run.log.1.
-Read /path/to/restore-logs/run.log and identify the failed stage.
+Analyze what happened to the ADB restore in this folder.
+Compare jobs/run.log with jobs/run.log.1.
+Search for request R-123 and identify the failed stage.
 ```
 
-On macOS, SRT grants read access to the selected live path and denies writes
-through the sandbox policy. The source stays on its existing mount, and a
-host append is visible on the next read. On Linux, the worker reads from a
-read-only bind mount. Both workers reject symlinks, special files, and reads
-across nested mounts.
+The agent uses `search_logs` to find matching lines in a file or directory.
+Search accepts a Python regular expression and a root-relative path, with `.`
+selecting the whole root. A match includes its file, line, and byte offset so the
+agent can use `read` to see surrounding context. Search reports incomplete
+coverage when it hits a limit or cannot examine part of the target. Host appends
+and rotated replacements are visible on the next tool call.
 
-Each read gets a fresh sandboxed process with a one-second CPU limit, a
-five-second read timeout, and at most 256 KiB per worker response. Linux enforces
-a 128 MiB address-space limit. On macOS, the kernel caps address-space growth
-at 128 MiB above the worker's startup size. The harness also monitors total
-physical footprint and terminates a worker when it detects usage above 128 MiB.
+Both tools share a read-only sandbox boundary and a ten-call budget per answer.
+They reject symlinks, hard-linked or special files, nested mounts, and reserved
+paths. Each call has a one-second CPU limit and a five-second wall-clock timeout.
+Linux caps the worker's address space at 128 MiB. On macOS, the harness caps
+address-space growth and monitors the worker's physical footprint.
 
-Sessions are stored by launch directory. Each question chooses its own file
-scope, and the sandbox starts only when the model calls the file tool.
+The root stays fixed for the session. Restart with a new `--logs-root` to switch
+bundles or if the root moves. Session transcripts record the canonical log root.
+Automatic resume and `--resume` use transcripts in the new format for the same
+root. Older transcripts remain on disk.
 
 On the first launch, select `claude` or `openai` and enter the API key.
 
@@ -117,15 +120,29 @@ python3 -m unittest discover -s tests/unittests
 python3 -m unittest discover -s tests/harness
 ```
 
-Run the live sandbox tests on a machine with SRT or Bubblewrap configured.
-They use synthetic logs to verify live appends, read-only access, blocked
-host access and networking, and CPU, memory, and output limits. The macOS
-containment test binds a local loopback listener. CI runs the macOS live
-suite on pull requests and on pushes to its configured branches.
+Run the live sandbox tests with SRT installed. The tests use synthetic logs and
+cover search, read, live appends and rotation, resource limits, and an
+independent probe of filesystem and network access. CI runs them on macOS and
+Linux x86-64.
 
 ```sh
 LOG_ANALYSIS_LIVE_SANDBOX=1 python3 -m unittest discover -s tests/harness -p test_sandbox_live.py
 ```
+
+### Model and judge evals
+
+The eval runner sends synthetic logs through the sandbox and records tool
+arguments and outcomes separately from final answers. Run a single provider or
+select `--provider both`. The Claude agent uses its saved CLI configuration.
+The OpenAI agent uses `OPENAI_API_KEY` or its saved CLI configuration.
+
+```sh
+python3 tests/evals/run_evals.py --provider claude --only folder_only_adb_restore --runs 1
+python3 tests/evals/llm_judge_evals.py --results evals/results/RESULTS.jsonl
+```
+
+The judge uses the existing optional Phoenix eval dependencies. It uses the
+saved Claude credential for Claude runs and `ANTHROPIC_API_KEY` for OpenAI runs.
 
 ## Code layout
 
@@ -134,11 +151,12 @@ LOG_ANALYSIS_LIVE_SANDBOX=1 python3 -m unittest discover -s tests/harness -p tes
 - [`src/providers.py`](src/providers.py) uses the OpenAI and Anthropic SDKs to
   stream answer text and report token usage through a common interface.
 - [`src/tools.py`](src/tools.py) checks the read-only file boundary and uses byte
-  offsets to read pages of up to 30 KiB.
+  offsets to read pages of up to 30 KiB. The search worker returns matching lines
+  and reports scan coverage.
 - [`src/tool_dispatch.py`](src/tool_dispatch.py) validates and dispatches tool
   calls with a shared per-turn budget.
-- [`src/file_sandbox.py`](src/file_sandbox.py) launches the file worker, scopes
-  access to the current question, and bounds worker output. The CLI, model
+- [`src/file_sandbox.py`](src/file_sandbox.py) launches the file worker inside
+  SRT, limits access to the session log root, and bounds worker output. The CLI, model
   calls, and session storage run in the host process.
 - [`src/session_store.py`](src/session_store.py) stores the session's history in jsonl format, so you can resume from last stage. 
 

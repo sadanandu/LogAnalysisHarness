@@ -7,18 +7,19 @@ import stat
 import sys
 import warnings
 from ast import literal_eval
-from contextlib import ExitStack, closing, nullcontext
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NoReturn, Optional, Protocol, TextIO
 
-from file_sandbox import SRTWorker
+from file_sandbox import ROOT_CHANGED, SRTWorker
 from phoenix_tracer import configure_tracing, mark_failed, set_span_value, trace_span
 from providers import APIKeyRejectedError, AnswerStream, ClaudeClient, Message, OpenAIClient, TokenUsage
 from session_store import Exchange, append_turn, harness_home, open_session_file
-from tool_dispatch import ReadFile
+from tool_dispatch import ReadFile, SearchLogs
 from tools import open_log_source
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -71,40 +72,67 @@ def _read_finished(event: str) -> bool:
     return isinstance(result, dict) and ("error" in result or result.get("next_offset") is None)
 
 
-def _select_log_input(question: str, launch_dir: Path) -> tuple[Path, str]:
-    """Select one POSIX path from the question and describe its scope to the model."""
-    paths = set()
-    for match in ABSOLUTE_PATH.finditer(question):
-        if match["url"] is not None:
-            continue
-        if match["unclosed"] is not None:
-            raise RuntimeError("Close the quotes around the absolute log path.")
-        path = match["quoted"] or match["bare"]
-        if ".." in path.split("/") or "\0" in path:
-            raise RuntimeError("Use an absolute log path without parent traversal.")
-        if match["bare"] is not None:
-            path = re.sub(r"\\([ \t])", r"\1", path.rstrip(".,;:!?)]}>"))
-        paths.add(Path(path))
-    if len(paths) > 1:
-        raise RuntimeError("Use one absolute log path per question. Give the shared directory for multiple files.")
-    if not paths:
-        return launch_dir, "File paths for this question are relative to the launch directory."
+@dataclass(frozen=True)
+class SessionLogRoot:
+    path: Path
+    identity: tuple[int, int]
 
-    source = paths.pop()
-    try:
-        with open_log_source(source) as (_, info):
-            directory = stat.S_ISDIR(info.st_mode)
-    except OSError as error:
-        raise RuntimeError("Select an existing absolute log file or directory without symbolic links.") from error
-    except ValueError as error:
-        raise RuntimeError(str(error)) from error
-    if directory:
-        return source, "The absolute path in this question names the log directory. Use paths relative to it."
-    return source, "The absolute path in this question names a single file. Read it using only its basename."
+    def check(self) -> None:
+        try:
+            with open_log_source(self.path) as (_, info):
+                if (info.st_dev, info.st_ino) == self.identity:
+                    return
+        except (OSError, ValueError):
+            pass
+        raise RuntimeError(ROOT_CHANGED)
+
+
+@contextmanager
+def _pin_log_root(path: Path) -> Iterator[SessionLogRoot]:
+    with ExitStack() as stack:
+        try:
+            _, info = stack.enter_context(open_log_source(path))
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("The log root must be a directory.")
+        except (OSError, ValueError):
+            raise RuntimeError("Use --logs-root with an existing directory outside protected paths and without symlinks.") from None
+        # Keep the inode pinned even if another process removes the directory.
+        yield SessionLogRoot(path, (info.st_dev, info.st_ino))
+
+
+def _relative_question(question: str, root: Path, *, strict: bool = True) -> str:
+    """Translate pasted log paths without changing the session's approved root."""
+    def replace(match: re.Match) -> str:
+        if match["url"] is not None:
+            return match[0]
+        if match["unclosed"] is not None:
+            if strict:
+                raise RuntimeError("Close the quotes around the absolute log path.")
+            return "[log path]"
+        path = match["quoted"] or match["bare"]
+        bare = path.rstrip(".,;:!?)]}>") if match["bare"] is not None else path
+        suffix = path[len(bare):]
+        path = re.sub(r"\\([ \t])", r"\1", bare)
+        if ".." in path.split("/") or "\0" in path:
+            if strict:
+                raise RuntimeError("Use a root-relative log path without parent traversal.")
+            return "[log path]"
+        try:
+            relative = str(Path(path).relative_to(root))
+        except ValueError:
+            if strict:
+                raise RuntimeError("Use a root-relative log path or restart with --logs-root for a different bundle.") from None
+            return "[outside log root]"
+        quote = match["quote"] or ""
+        if not quote and any(character.isspace() for character in relative):
+            quote = '"'
+        return f"{quote}{relative}{quote}{suffix}"
+
+    return ABSOLUTE_PATH.sub(replace, question).replace(str(root), ".")
 
 
 class StreamAnswer(Protocol):
-    def __call__(self, messages: list[Message], *, read_file: ReadFile) -> AnswerStream:
+    def __call__(self, messages: list[Message], *, read_file: ReadFile, search_logs: SearchLogs) -> AnswerStream:
         ...
 
 
@@ -112,7 +140,17 @@ def run_qna(
     stream_answer: StreamAnswer,
     session_file: TextIO,
     exchanges: list[Exchange],
-    launch_dir: Path,
+    log_root: SessionLogRoot | Path,
+) -> NoReturn:
+    if isinstance(log_root, Path):
+        with _pin_log_root(log_root) as pinned:
+            _run_qna(stream_answer, session_file, exchanges, pinned)
+    else:
+        _run_qna(stream_answer, session_file, exchanges, log_root)
+
+
+def _run_qna(
+    stream_answer: StreamAnswer, session_file: TextIO, exchanges: list[Exchange], log_root: SessionLogRoot,
 ) -> NoReturn:
     """Prompt for questions until interrupted or the API rejects the key.
 
@@ -120,15 +158,18 @@ def run_qna(
     """
     system_prompt = Path(__file__).resolve().with_name("SYSTEM_PROMPT").read_text(encoding="utf-8")
     messages: list[Message] = []
+    root_text = str(log_root.path)
     for question, response in exchanges:
-        messages.extend([{"role": "user", "content": question}, {"role": "assistant", "content": response}])
+        messages.extend([
+            {"role": "user", "content": _relative_question(question, log_root.path, strict=False)},
+            {"role": "assistant", "content": response.replace(root_text, ".")},
+        ])
     round_number = len(exchanges) + 1
     while True:
         question = input(f"Question {round_number}: ").strip()
         if not question:
             continue
 
-        user_message = {"role": "user", "content": question}
         answer_parts: list[str] = []
         visible_answer_parts: list[str] = []
         reading_path = None
@@ -140,9 +181,9 @@ def run_qna(
         status = "failed"
         with trace_span("AGENT: Q&A turn", "AGENT", {"harness.turn.number": round_number}, input_value=question) as span:
             try:
-                with trace_span("CHAIN: Select log input", "CHAIN") as selection_span:
-                    source, scope = _select_log_input(question, launch_dir)
-                    set_span_value(selection_span, "output", {"source": str(source), "scope": scope})
+                log_root.check()
+                normalized = _relative_question(question, log_root.path)
+                user_message = {"role": "user", "content": normalized}
                 with trace_span(
                     "CHAIN: Load context",
                     "CHAIN",
@@ -150,26 +191,40 @@ def run_qna(
                     input_value={"previous_message_count": len(messages) + 1, "question": question},
                 ) as context_span:
                     request_messages = [
-                        {"role": "system", "content": system_prompt + "\n\n" + scope},
+                        {"role": "system", "content": system_prompt},
                         *messages,
                         user_message,
                     ]
                     set_span_value(context_span, "output", request_messages)
+                def search_with_progress(query: str, path: str):
+                    nonlocal after_read_status, line_open
+                    if line_open:
+                        print()
+                    display_path = path if path.isprintable() else repr(path)
+                    print(f"Searching logs in {display_path}", flush=True)
+                    after_read_status, line_open = True, False
+                    result = worker.search_logs(query, path)
+                    return {
+                        **result,
+                        "matches": [{**hit, "excerpt": hit["excerpt"].replace(root_text, ".")}
+                                    for hit in result["matches"]],
+                    }
+
+                def read_logs(path: str, offset: int):
+                    result = worker.read(path, offset)
+                    return {**result, "text": result["text"].replace(root_text, ".")}
+
                 try:
-                    with closing(SRTWorker(source)) as worker, closing(
-                        stream_answer(request_messages, read_file=worker.read)
+                    with closing(SRTWorker(log_root.path, identity=log_root.identity)) as worker, closing(
+                        stream_answer(request_messages, read_file=read_logs, search_logs=search_with_progress)
                     ) as stream:
                         for event in stream:
-                            # events received from the provider are either TokenUsage objects or strings
-                            # strings are either "Thinking...\n", "\nTool call: read(...)", or "\nTool output: {...}"
-                            # TokenUsage objects are received at the end of the stream and contain the input and output token counts
-
                             if isinstance(event, TokenUsage):
                                 usage = event
                                 break
                             answer_parts.append(event)
-                            #This is to handle text being shown on terminal when reading file. A bit unreadbale
-                            #but I will find a better way later TODO
+                            if event.strip().startswith("Tool call: search_logs("):
+                                continue
                             if event.startswith(TOOL_OUTPUT_PREFIX):
                                 if reading_path is not None and _read_finished(event):
                                     reading_path = None
@@ -210,7 +265,7 @@ def run_qna(
                     with trace_span(
                         "CHAIN: Update context", "CHAIN", input_value={"question": question, "response": answer_text}
                     ) as context_span:
-                        next_exchange = [user_message, {"role": "assistant", "content": answer_text}]
+                        next_exchange = [user_message, {"role": "assistant", "content": answer_text.replace(root_text, ".")}]
                         set_span_value(context_span, "output", next_exchange)
                     status = "completed"
             except KeyboardInterrupt:
@@ -322,26 +377,35 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     Return 1 when input ends, the session is interrupted, or a fatal error occurs.
     """
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--resume", type=Path, metavar="SESSION_FILE",
-                        help="resume an older transcript for the current working directory")
+                        help="resume a transcript for the selected log root")
+    parser.add_argument("--logs-root", type=Path, metavar="PATH",
+                        help="directory for file tools and session history (defaults to the launch directory)")
     parser.add_argument("--configure", action="store_true",
                         help="choose a new provider and API key before starting the session")
     parser.add_argument("--trace", action="store_true",
                         help="send spans, including their inputs and outputs, to Phoenix")
     args = parser.parse_args(argv)
     try:
-        launch_dir = Path.cwd()
-        config_file = harness_home() / "config.json"
-        settings = None if args.configure else load_model_settings(config_file)
-        if settings is None:
-            settings = configure_model(config_file)
-        tracing = configure_tracing(settings.provider, settings.model) if args.trace else nullcontext()
-        with tracing, ExitStack() as resources:
+        launch_dir = Path.cwd().resolve()
+        source = Path(".") if args.logs_root is None else args.logs_root.expanduser()
+        while source.parts[:1] == ("..",):
+            launch_dir = launch_dir.parent
+            source = Path(*source.parts[1:])
+        source = launch_dir / source
+        with ExitStack() as resources:
+            log_root = resources.enter_context(_pin_log_root(source))
+            config_file = harness_home() / "config.json"
+            settings = None if args.configure else load_model_settings(config_file)
+            if settings is None:
+                settings = configure_model(config_file)
+            tracing = configure_tracing(settings.provider, settings.model) if args.trace else nullcontext()
+            resources.enter_context(tracing)
             with trace_span(
                 "CHAIN: Load session", "CHAIN", input_value={"resume": str(args.resume) if args.resume else None}
             ) as span:
-                session_file, exchanges = resources.enter_context(open_session_file(args.resume))
+                session_file, exchanges = resources.enter_context(open_session_file(args.resume, logs_root=log_root.path))
                 if span is not None:
                     set_span_value(span, "output", {
                         "session_file": Path(session_file.name).name,
@@ -353,7 +417,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             client = CLIENTS[settings.provider](settings.api_key)
             client.model = settings.model
             print(f"Model: {client.model}")
-            run_qna(client.stream_answer, session_file, exchanges, launch_dir)
+            run_qna(client.stream_answer, session_file, exchanges, log_root)
     except APIKeyRejectedError as error:
         print(f"Error: {error} Run with --configure to update the saved key.", file=sys.stderr)
         return 1

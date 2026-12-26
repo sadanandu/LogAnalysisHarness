@@ -43,42 +43,47 @@ class SandboxWorkerTests(unittest.TestCase):
         self.assertIsNone(self.worker._process)
         self.assertIsNone(self.worker._private)
 
-    def test_linux_launcher_passes_pinned_source_and_seccomp_descriptors(self):
-        command = ["/usr/bin/bwrap", "--unshare-net"]
-        init = {"op": "open", "backend": "linux", "root": "/logs"}
-        active = False
-
-        @contextmanager
-        def command_context(source, *_runtime):
-            nonlocal active
-            self.assertEqual(source, self.root)
-            active = True
-            try:
-                yield command, (20, 21), init
-            finally:
-                active = False
-
-        def launch(argv, **kwargs):
-            self.assertTrue(active)
-            self.assertEqual(argv, command)
-            self.assertTrue(kwargs["close_fds"])
-            self.assertEqual(kwargs["pass_fds"], (20, 21))
-            self.assertFalse(kwargs["shell"])
-            self.assertNotEqual(Path(kwargs["cwd"]), self.root)
-            return Mock()
-
+    def test_linux_launcher_uses_srt_with_pinned_root_and_no_inherited_descriptors(self):
+        runtime = Path("/trusted/srt/dist/cli.js")
+        lib = Path("/trusted/lib.so")
+        real_readlink = os.readlink
         with (
             patch("file_sandbox.sys.platform", "linux"),
-            patch("linux_sandbox.linux_worker_command", side_effect=command_context),
-            patch("file_sandbox.subprocess.Popen", side_effect=launch) as popen,
+            patch("file_sandbox.platform.machine", return_value="x86_64"),
+            patch("file_sandbox.sysconfig.get_path", return_value=str(self.root.parent)),
+            patch("file_sandbox.find_srt", return_value=runtime),
+            patch("file_sandbox.which", return_value="/trusted/node"),
+            patch("file_sandbox._trusted_path", side_effect=lambda path, _root: path),
+            patch("file_sandbox.os.readlink", side_effect=lambda path, **kwargs:
+                  "net:[18]" if path == "/proc/self/ns/net" else real_readlink(path, **kwargs)),
+            patch("linux_sandbox.linux_runtime_paths", return_value={lib}),
+            patch("linux_sandbox._reject_nested_mounts") as nested,
+            patch("file_sandbox.TemporaryDirectory", side_effect=self._worker_temporary_directory),
+            patch("file_sandbox.subprocess.run", side_effect=[
+                SimpleNamespace(stdout=b"v22.12.0\n"), SimpleNamespace(stdout=b"0.0.84\n")
+            ]) as version,
+            patch("file_sandbox.subprocess.Popen") as popen,
             patch("file_sandbox.os.set_blocking"),
             patch.object(self.worker, "_exchange", return_value={"ready": True, "pid": 2}) as exchange,
         ):
             self.worker._start()
             self.worker._stop()
+        nested.assert_called_once()
+        self.assertEqual(os.fstat(nested.call_args.args[0]).st_ino, self.root.stat().st_ino)
+        self.assertEqual(version.call_count, 2)
         popen.assert_called_once()
-        self.assertFalse(active)
-        self.assertEqual(exchange.call_args.args[0], init)
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[:3], ["/trusted/node", str(runtime), "--settings"])
+        self.assertTrue(popen.call_args.kwargs["close_fds"])
+        self.assertNotIn("pass_fds", popen.call_args.kwargs)
+        init = exchange.call_args.args[0]
+        self.assertEqual(init["network_namespace"], "net:[18]")
+        self.assertEqual(init["root"], str(self.root))
+        profile = json.loads(Path(init["settings"]).read_text(encoding="utf-8"))
+        self.assertIn({"path": str(lib), "literal": True}, profile["filesystem"]["allowRead"])
+        self.assertIn({"path": init["settings"], "literal": True}, profile["filesystem"]["denyRead"])
+        self.assertEqual(profile["network"]["allowedDomains"], [])
+        self.assertFalse(profile["network"]["allowAllUnixSockets"])
         self.assertIsNone(self.worker._process)
 
     def test_macos_worker_pins_live_exact_source_and_applies_read_only_policy(self):
@@ -108,7 +113,9 @@ class SandboxWorkerTests(unittest.TestCase):
                     patch("file_sandbox.which", return_value="/trusted/node"),
                     patch("file_sandbox._trusted_path", side_effect=lambda path, _root: path),
                     patch("file_sandbox.open_log_source", side_effect=pin_source) as pin,
-                    patch("file_sandbox.subprocess.run", return_value=SimpleNamespace(stdout=b"0.0.84\n")) as version,
+                    patch("file_sandbox.subprocess.run", side_effect=[
+                        SimpleNamespace(stdout=b"v22.12.0\n"), SimpleNamespace(stdout=b"0.0.84\n")
+                    ]) as version,
                     patch("file_sandbox.subprocess.Popen") as popen,
                     patch("file_sandbox.os.set_blocking"),
                     patch("file_sandbox.os.getpgid", return_value=popen.return_value.pid),
@@ -133,7 +140,7 @@ class SandboxWorkerTests(unittest.TestCase):
                         self.assertNotIn({"path": str(self.root), "literal": True}, filesystem["allowRead"])
                     self.assertEqual(os.fstat(descriptor).st_ino, current_info.st_ino)
                     pin.assert_called_once_with(source)
-                    version.assert_called_once()
+                    self.assertEqual(version.call_count, 2)
                     self.assertEqual(popen.call_count, 2)
 
                     worker.close()
@@ -149,7 +156,7 @@ class SandboxWorkerTests(unittest.TestCase):
             patch("file_sandbox.sys.platform", "darwin"),
             patch("file_sandbox.gettempdir", return_value=str(scratch)),
             patch("file_sandbox.TemporaryDirectory") as temporary,
-            patch.object(worker, "_prepare_darwin", side_effect=FileWorkerError("stop after scratch setup")),
+            patch.object(worker, "_prepare_srt", side_effect=FileWorkerError("stop after scratch setup")),
         ):
             temporary.return_value.name = str(scratch / "harness-srt")
             with self.assertRaisesRegex(FileWorkerError, "stop after scratch setup"):
@@ -206,7 +213,9 @@ class SandboxWorkerTests(unittest.TestCase):
             patch("file_sandbox.which", return_value="/trusted/node"),
             patch("file_sandbox._trusted_path", side_effect=lambda path, _root: path),
             patch("file_sandbox.TemporaryDirectory") as temp_dir,
-            patch("file_sandbox.subprocess.run", return_value=SimpleNamespace(stdout=b"0.0.0\n")),
+            patch("file_sandbox.subprocess.run", side_effect=[
+                SimpleNamespace(stdout=b"v22.12.0\n"), SimpleNamespace(stdout=b"0.0.0\n")
+            ]),
             patch("file_sandbox.subprocess.Popen") as popen,
         ):
             temp_dir.return_value.name = str(self.root)
@@ -239,7 +248,7 @@ class SandboxWorkerTests(unittest.TestCase):
                 patch("file_sandbox.TRUSTED_PATH", str(search_dir)),
                 patch("file_sandbox.find_srt", return_value=Path("/trusted/srt")),
                 patch.object(Path, "resolve", autospec=True, side_effect=resolve),
-                patch("file_sandbox.subprocess.run", return_value=SimpleNamespace(stdout=b"0.0.0\n")) as version,
+                patch("file_sandbox.subprocess.run") as version,
                 patch("file_sandbox.subprocess.Popen") as popen,
             ):
                 with self.assertRaisesRegex(FileWorkerError, "runtime and approved log directory must be separate"):
@@ -262,7 +271,9 @@ class SandboxWorkerTests(unittest.TestCase):
             patch("file_sandbox.TRUSTED_PATH", str(trusted)),
             patch("file_sandbox.find_srt", return_value=runtime),
             patch("file_sandbox.TemporaryDirectory", return_value=temp_dir),
-            patch("file_sandbox.subprocess.run", return_value=SimpleNamespace(stdout=b"0.0.84\n")) as version,
+            patch("file_sandbox.subprocess.run", side_effect=[
+                SimpleNamespace(stdout=b"v22.12.0\n"), SimpleNamespace(stdout=b"0.0.84\n")
+            ]) as version,
             patch("file_sandbox.subprocess.Popen") as popen,
             patch("file_sandbox.os.set_blocking"),
             patch("file_sandbox.os.killpg"),
@@ -276,7 +287,9 @@ class SandboxWorkerTests(unittest.TestCase):
             finally:
                 self.worker.close()
 
-        self.assertEqual(version.call_args.args[0], [str(node), str(runtime), "--version"])
+        self.assertEqual([entry.args[0] for entry in version.call_args_list], [
+            [str(node), "--version"], [str(node), str(runtime), "--version"],
+        ])
         self.assertEqual(popen.call_args.args[0][:3], [str(node), str(runtime), "--settings"])
 
     def test_read_timeout_closes_the_worker_and_settings(self):
@@ -297,6 +310,36 @@ class SandboxWorkerTests(unittest.TestCase):
         process.stdout.close.assert_called_once_with()
         killpg.assert_called_once_with(process.pid, signal.SIGKILL)
         private.cleanup.assert_called_once_with()
+
+    def test_search_timeout_and_invalid_payloads_cleanup_without_host_fallback(self):
+        valid_hit = {"path": "run.log", "line": 1, "offset": 0, "excerpt": "hit"}
+        valid = {"matches": [valid_hit], "complete": True, "skipped": {}, "incomplete_reasons": []}
+        for name, failure in (
+            ("timeout", TimeoutError()),
+            ("invalid line", {**valid, "matches": [{**valid_hit, "line": True}]}),
+            ("invalid offset", {**valid, "matches": [{**valid_hit, "offset": -1}]}),
+            ("absolute path", {**valid, "matches": [{**valid_hit, "path": "/outside.log"}]}),
+            ("oversized excerpt", {**valid, "matches": [{**valid_hit, "excerpt": "é" * 257}]}),
+            ("invalid coverage", {**valid, "complete": 1}),
+        ):
+            process, private = Mock(), Mock()
+            options = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
+            with (
+                self.subTest(name=name),
+                patch.object(self.worker, "_process", process),
+                patch.object(self.worker, "_private", private),
+                patch.object(self.worker, "_start"),
+                patch.object(self.worker, "_exchange", **options),
+                patch("file_sandbox.os.killpg") as killpg,
+            ):
+                with self.assertRaises(FileWorkerError):
+                    self.worker.search_logs("hit", ".")
+                self.assertIsNone(self.worker._process)
+                self.assertIsNone(self.worker._private)
+                process.stdin.close.assert_called_once_with()
+                process.stdout.close.assert_called_once_with()
+                private.cleanup.assert_called_once_with()
+                killpg.assert_called_once_with(process.pid, signal.SIGKILL)
 
     def test_cleanup_does_not_replace_a_worker_error_if_signal_is_denied(self):
         self.worker._process = Mock()
