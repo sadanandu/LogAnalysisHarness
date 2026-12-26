@@ -1,12 +1,14 @@
 """Serve bounded file-tool requests under the sandbox profile."""
 
+import errno
 import json
 import os
 import resource
+import struct
 import sys
 from pathlib import Path
 
-from tools import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, open_live_log_source, open_log_file, open_log_root, read
+from tools import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, open_live_log_source, read, search_logs
 
 
 CPU_SECONDS = 1
@@ -71,35 +73,71 @@ def send(message):
     sys.stdout.buffer.flush()
 
 
-def _require_denied_settings(settings: str) -> None:
-    # The owner can read the settings file outside SRT. The worker must not.
+def _require_denied_settings(settings: str, *, masked: bool = False) -> None:
+    # The owner can read the settings outside SRT. Linux can mask the contents.
     try:
         fd = os.open(settings, os.O_RDONLY)
     except PermissionError:
-        pass
-    else:
+        return
+    except FileNotFoundError:
+        if masked:
+            return
+        raise
+    try:
+        if masked and not os.read(fd, 1):
+            return
+    finally:
         os.close(fd)
-        raise PermissionError("The sandbox filesystem policy is not active.")
+    raise PermissionError("The sandbox filesystem policy is not active.")
 
 
-def _require_hidden_host_dirs() -> None:
-    for path in ("/etc/shadow", "/home", "/proc", "/root"):
-        try:
-            os.lstat(path)
-        except FileNotFoundError:
-            continue
-        raise PermissionError("The sandbox filesystem policy is not active.")
+def _no_network_filter(machine: str) -> bytes:
+    """Deny new sockets and io_uring even inside SRT's isolated network."""
+    socket_syscalls = {"x86_64": (0xC000003E, 41, 53), "aarch64": (0xC00000B7, 198, 199)}
+    if machine not in socket_syscalls:
+        raise ValueError("The Linux socket filter requires x86_64 or aarch64.")
+    audit_arch, socket, socketpair = socket_syscalls[machine]
+    # Classic seccomp BPF metadata supplies the syscall number and audit architecture.
+    load_word, eq, greater_or_equal, ret = 0x20, 0x15, 0x35, 0x06
+    allow, deny, kill = 0x7FFF0000, 0x00050000 | errno.EPERM, 0x80000000
+    instructions = [
+        (load_word, 0, 0, 4),
+        (eq, 1, 0, audit_arch),
+        (ret, 0, 0, kill),
+        (load_word, 0, 0, 0),
+        (greater_or_equal, 3, 0, 0x40000000),
+        (eq, 2, 0, socket),
+        (eq, 1, 0, socketpair),
+        (eq, 0, 1, 425),  # io_uring_setup
+        (ret, 0, 0, deny),
+        (ret, 0, 0, allow),
+    ]
+    return b"".join(struct.pack("=HBBI", *instruction) for instruction in instructions)
 
 
-def _verify_linux_root(root, init: dict) -> None:
-    selected = init.get("selected_file")
-    if selected is None:
-        info = os.fstat(root.fd)
-    else:
-        with open_log_file(root, selected) as (_, info):
-            pass
-    if (info.st_dev, info.st_ino) != (init["device"], init["inode"]):
-        raise PermissionError("The approved log root changed during startup.")
+def _require_linux_boundary(host_network: str) -> None:
+    import ctypes
+
+    if os.readlink("/proc/self/ns/net") == host_network:
+        raise PermissionError("The sandbox network namespace is not isolated.")
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    unix_socket = libc.socket(1, 1, 0)  # AF_UNIX, SOCK_STREAM
+    if unix_socket >= 0:
+        os.close(unix_socket)
+    if unix_socket >= 0 or ctypes.get_errno() != errno.EPERM:
+        raise PermissionError("The SRT socket policy is not active.")
+
+    class Filter(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ushort), ("instructions", ctypes.c_void_p)]
+
+    program = _no_network_filter(os.uname().machine)
+    instructions = ctypes.create_string_buffer(program)
+    policy = Filter(len(program) // 8, ctypes.addressof(instructions))
+    prctl = libc.prctl
+    if (prctl(38, 1, 0, 0, 0) != 0  # PR_SET_NO_NEW_PRIVS
+            or prctl(22, 2, ctypes.byref(policy), 0, 0) != 0):  # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+        raise PermissionError("Could not enforce the file worker's network policy.")
 
 
 def main() -> None:
@@ -112,29 +150,31 @@ def main() -> None:
     path = Path(init["root"])
     selected = init.get("selected_file")
     if backend == "linux":
-        _require_hidden_host_dirs()
-        source = open_log_root(path, selected_file=selected)
+        _require_denied_settings(init["settings"], masked=True)
+        _require_linux_boundary(init["network_namespace"])
     elif backend == "darwin":
         _require_denied_settings(init["settings"])
-        source = open_live_log_source(path, selected_file=selected, device=init["device"], inode=init["inode"])
     else:
         raise ValueError("Unknown file worker sandbox backend.")
 
-    with source as root:
-        if backend == "linux":
-            _verify_linux_root(root, init)
+    with open_live_log_source(path, selected_file=selected, device=init["device"], inode=init["inode"]) as root:
         send({"ready": True, "pid": os.getpid()})
         request = receive()
-        if not request or request.get("op") != "read":
+        if not request or request.get("op") not in ("read", "search_logs"):
             raise ValueError("Unknown file worker operation.")
         try:
-            result = read(root, request["path"], request["offset"])
+            if request["op"] == "read" and request.keys() == {"op", "path", "offset"}:
+                result = read(root, request["path"], request["offset"])
+            elif request["op"] == "search_logs" and request.keys() == {"op", "path", "query"}:
+                result = search_logs(root, request["query"], request["path"])
+            else:
+                raise ValueError("Invalid file worker request.")
         except FileNotFoundError:
             result = {"error": "File not found in the approved log directory."}
         except ValueError as error:
             result = {"error": str(error)}
         except OSError:
-            result = {"error": "Could not read the selected file."}
+            result = {"error": "Could not read the selected log target."}
         send(result)
         # Keep the footprint observable until the host receives the result.
         if sys.stdin.buffer.read(1):

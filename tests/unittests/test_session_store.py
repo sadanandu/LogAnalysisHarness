@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from session_store import append_turn, open_session_file  # noqa: E402
+from session_store import SESSION_VERSION, append_turn, open_session_file  # noqa: E402
 
 
 class SessionStoreTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class SessionStoreTests(unittest.TestCase):
         self.addCleanup(home.stop)
 
         self.saved = self.home / "saved.jsonl"
-        self.header = json.dumps({"type": "session", "working_directory": str(self.working_dir)}) + "\n"
+        self.header = json.dumps({"type": "session", "version": SESSION_VERSION, "logs_root": str(self.working_dir)}) + "\n"
 
     def test_new_session_publishes_header_and_flushes_appended_turn(self):
         with open_session_file() as (session, exchanges):
@@ -44,7 +44,7 @@ class SessionStoreTests(unittest.TestCase):
             self.assertEqual(len(records), 2)
             header, turn = records
             self.assertEqual(header["type"], "session")
-            self.assertEqual(header["working_directory"], str(self.working_dir))
+            self.assertEqual(header["logs_root"], str(self.working_dir))
             self.assertEqual(turn, {
                 "type": "turn",
                 "question": "What failed?\nGive details.",
@@ -111,7 +111,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(self.saved.read_bytes(), original_bytes)
 
     def test_explicit_resume_rejects_empty_and_other_directory_transcripts(self):
-        foreign_header = json.dumps({"type": "session", "working_directory": str(self.home)}) + "\n"
+        foreign_header = json.dumps({"type": "session", "version": SESSION_VERSION, "logs_root": str(self.home)}) + "\n"
         for transcript in ("", foreign_header):
             with self.subTest(transcript=transcript):
                 self.saved.write_text(transcript, encoding="utf-8")

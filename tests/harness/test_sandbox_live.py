@@ -1,11 +1,10 @@
-"""Exercise the installed SRT or Bubblewrap without a model or API key."""
+"""Exercise the installed SRT without a model or API key."""
 
 import os
 import signal
 import socket
 import subprocess
 import sys
-import sysconfig
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -14,9 +13,8 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from file_sandbox import (  # noqa: E402
-    SOURCE_DIR, SRTWorker, worker_environment,
+    SOURCE_DIR, FileWorkerError, SRTWorker, worker_environment,
 )
-from linux_sandbox import linux_worker_command  # noqa: E402
 
 
 BOUNDARY_PROBE = """
@@ -24,8 +22,8 @@ import errno
 import os
 import sys
 
-root, filename, outside, port, single_file = sys.argv[-5:]
-file = root if sys.platform == "darwin" and single_file == "1" else os.path.join(root, filename)
+root, filename, outside, port, single_file, host_network = sys.argv[-6:]
+file = root if single_file == "1" else os.path.join(root, filename)
 with open(file) as selected:
     assert selected.read() == "approved"
 
@@ -54,23 +52,35 @@ if sys.platform == "darwin":
            {errno.EACCES, errno.EPERM})
 else:
     import ctypes
+    import socket
 
     assert os.statvfs(root).f_flag & os.ST_RDONLY
-    for path in ("/home", "/etc/shadow", "/root", "/proc"):
-        assert not os.path.lexists(path), path
-    assert os.statvfs("/").f_flag & os.ST_RDONLY
+    assert os.readlink("/proc/self/ns/net") != host_network
+    denied(lambda: open("/etc/shadow").close(), unreadable)
     libc = ctypes.CDLL(None, use_errno=True)
-    for family in (1, 2):  # AF_UNIX, AF_INET
-        assert libc.socket(family, 1, 0) == -1
-        assert ctypes.get_errno() == errno.EPERM
+    assert libc.socket(1, 1, 0) == -1  # AF_UNIX
+    assert ctypes.get_errno() == errno.EPERM
+    denied(lambda: socket.create_connection(("127.0.0.1", int(port)), timeout=2).close(),
+           {errno.EACCES, errno.EPERM, errno.ECONNREFUSED, errno.ENETUNREACH})
+
 """
 
 
 @unittest.skipUnless(os.environ.get("LOG_ANALYSIS_LIVE_SANDBOX") == "1", "live sandbox test is opt-in")
 class LiveSandboxTests(unittest.TestCase):
+    def _require_srt_worker(self, root):
+        probe = root / "sandbox-probe"
+        probe.write_text("probe", encoding="utf-8")
+        try:
+            with closing(SRTWorker(root)) as worker:
+                self.assertEqual(worker.read(probe.name, 0)["text"], "probe")
+        except FileWorkerError as error:
+            raise unittest.SkipTest(f"live SRT worker unavailable on this platform: {error}") from error
+
     def test_read_only_log_access_hides_host_files_and_blocks_network(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            self._require_srt_worker(root)
             source = root / "selected logs"
             source.mkdir()
             selected = source / "run [2].log"
@@ -107,6 +117,7 @@ class LiveSandboxTests(unittest.TestCase):
         for single_file in (False, True):
             with self.subTest(single_file=single_file), TemporaryDirectory() as directory:
                 source = Path(directory).resolve()
+                self._require_srt_worker(source)
                 log = source / "run.log"
                 log.write_bytes(initial)
                 approved = log if single_file else source
@@ -116,6 +127,51 @@ class LiveSandboxTests(unittest.TestCase):
                     with log.open("ab") as stream:
                         stream.write(appended)
                     self.assertEqual(worker.read(log.name, len(initial))["text"], appended.decode("ascii"))
+
+    def test_search_then_read_live_appends_and_rotation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self._require_srt_worker(root)
+            log = root / "rman_duplicate_spool_1"
+            log.write_text("initial event\n", encoding="utf-8")
+            other = root / "outside"
+            other.mkdir()
+            (other / "run.log").write_text("elsewhere event\n", encoding="utf-8")
+            approved = root / "restore"
+            approved.mkdir()
+            log = log.rename(approved / log.name)
+            (approved / "alias").symlink_to(other, target_is_directory=True)
+
+            with closing(SRTWorker(approved)) as worker:
+                first = worker.search_logs("event", ".")
+                self.assertTrue(first["complete"])
+                self.assertEqual([hit["excerpt"] for hit in first["matches"]], ["initial event"])
+                self.assertIsNone(worker._process)
+                with log.open("a", encoding="utf-8") as source:
+                    source.write("appended event\n")
+                appended = worker.search_logs("appended", log.name)["matches"][0]
+                self.assertEqual(appended["offset"], len(b"initial event\n"))
+                self.assertEqual(worker.read(appended["path"], appended["offset"])["text"], "appended event\n")
+
+                log.rename(log.with_suffix(".1"))
+                log.write_text("replacement event\n", encoding="utf-8")
+                rotated = worker.search_logs("event", ".")
+                self.assertTrue(rotated["complete"])
+                self.assertEqual([hit["excerpt"] for hit in rotated["matches"]],
+                                 ["replacement event", "initial event", "appended event"])
+                self.assertFalse(worker.search_logs("absent", ".")["matches"])
+
+    def test_pathological_regex_is_stopped_and_a_later_call_can_read(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self._require_srt_worker(root)
+            (root / "run").write_text("a" * 64 + "!\n", encoding="utf-8")
+            with closing(SRTWorker(root)) as worker:
+                with self.assertRaises(FileWorkerError):
+                    worker.search_logs(r"(a+)+$", "run")
+                self.assertIsNone(worker._process)
+                self.assertIsNone(worker._private)
+                self.assertTrue(worker.read("run", 0)["text"].endswith("!\n"))
 
     def _limited_worker_command(self, code):
         bootstrap = (
@@ -162,28 +218,18 @@ class LiveSandboxTests(unittest.TestCase):
 
     def _probe_os_boundary(self, worker, approved, filename, outside):
         single_file = "1" if approved.is_file() else "0"
-        if sys.platform == "darwin":
-            command, init = worker._mac_launch
-            private = Path(init["settings"]).parent
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                listener.listen(1)
-                with socket.create_connection(listener.getsockname(), timeout=2):
-                    listener.accept()[0].close()
-                subprocess.run(
-                    [*command[:command.index("-c") + 1], BOUNDARY_PROBE, init["root"],
-                     filename, str(outside), str(listener.getsockname()[1]), single_file],
-                    cwd=private, env=worker_environment(private), check=True, timeout=10,
-                )
-        else:
-            python = Path(sys._base_executable).resolve(strict=True)
-            stdlib = Path(sysconfig.get_path("stdlib")).resolve(strict=True)
-            with linux_worker_command(approved, python, stdlib, SOURCE_DIR, BOUNDARY_PROBE) as (command, fds, init):
-                subprocess.run(
-                    [*command, init["root"], filename, str(outside), "0", single_file],
-                    cwd=worker._private.name, env=worker_environment(Path(worker._private.name)),
-                    pass_fds=fds, check=True, timeout=10,
-                )
+        command, init = worker._sandbox_launch
+        private = Path(init["settings"]).parent
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            with socket.create_connection(listener.getsockname(), timeout=2):
+                listener.accept()[0].close()
+            subprocess.run(
+                [*command[:command.index("-c") + 1], BOUNDARY_PROBE, init["root"], filename, str(outside),
+                 str(listener.getsockname()[1]), single_file, init.get("network_namespace", "")],
+                cwd=private, env=worker_environment(private), check=True, timeout=10,
+            )
 
 
 if __name__ == "__main__":

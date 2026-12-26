@@ -50,9 +50,6 @@ class FileWorkerStartupTests(unittest.TestCase):
         patches.enter_context(patch.object(file_worker, "sys", streams))
         patches.enter_context(patch.object(file_worker, "os", self.worker_os))
         self.enforce_limits = patches.enter_context(patch.object(file_worker, "enforce_limits"))
-        self.open_root = patches.enter_context(
-            patch.object(file_worker, "open_log_root", return_value=nullcontext(self.root))
-        )
         self.open_live_source = patches.enter_context(
             patch.object(file_worker, "open_live_log_source", return_value=nullcontext(self.root))
         )
@@ -113,23 +110,25 @@ class FileWorkerStartupTests(unittest.TestCase):
             file_worker.main()
         self.read.assert_called_once()
 
-    def test_linux_readiness_checks_the_selected_read_only_file(self):
+    def test_linux_readiness_checks_the_srt_mask_and_network(self):
         filename = "one.log"
-        init = {"op": "open", "backend": "linux", "root": "/logs", "inode": 88, "device": 99, "selected_file": filename}
+        init = {
+            "op": "open", "backend": "linux", "root": "/logs", "settings": self.settings_path,
+            "inode": 88, "device": 99, "selected_file": filename, "network_namespace": "net:[18]",
+        }
         messages = (init, {"op": "read", "path": filename, "offset": 0})
         self.input.truncate(0)
         self.input.write(b"".join((json.dumps(message) + "\n").encode("ascii") for message in messages))
         self.input.seek(0)
-        self.worker_os.lstat = Mock(side_effect=FileNotFoundError)
+        self.worker_os.open.side_effect = None
+        self.worker_os.open.return_value = 11
+        self.worker_os.read = Mock(return_value=b"")
         self.read.return_value = {}
-        with patch.object(file_worker, "open_log_file", return_value=nullcontext((8, SimpleNamespace(
-            st_dev=99, st_ino=88
-        )))) as open_file:
+        with patch.object(file_worker, "_require_linux_boundary") as boundary:
             file_worker.main()
-        self.assertEqual([call.args[0] for call in self.worker_os.lstat.call_args_list],
-                         ["/etc/shadow", "/home", "/proc", "/root"])
-        self.open_root.assert_called_once_with(Path("/logs"), selected_file=filename)
-        open_file.assert_called_once_with(self.root, filename)
+        boundary.assert_called_once_with("net:[18]")
+        self.worker_os.read.assert_called_once_with(11, 1)
+        self.open_live_source.assert_called_once_with(Path("/logs"), selected_file=filename, inode=88, device=99)
         self.read.assert_called_once_with(self.root, filename, 0)
 
 

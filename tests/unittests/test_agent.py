@@ -9,13 +9,16 @@ import warnings
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from anthropic import BadRequestError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import agent  # noqa: E402
+from harness import _relative_question, open_harness  # noqa: E402
+from tool_dispatch import ToolTurn  # noqa: E402
+from session_store import SESSION_VERSION  # noqa: E402
 
 
 class AgentOutputTests(unittest.TestCase):
@@ -153,27 +156,23 @@ class LogInputSelectionTests(unittest.TestCase):
         self.log = self.logs / "run.log"
         self.log.touch()
 
-    def test_reads_absolute_files_and_directories_from_natural_questions(self):
+    def test_translates_absolute_files_and_directories_in_natural_questions(self):
         spaced = self.logs / "worker's output [1].log"
-        spaced.touch()
-        escaped = self.logs / "second run.log"
-        escaped.touch()
-        escaped_text = str(escaped).replace(" ", "\\ ")
-        for question, expected, hint in (
-            (f"What failed in {self.log}?", self.log, "basename"),
-            (f"Inspect ({self.logs}) for timeouts", self.logs, "log directory"),
-            (f'Analyze "{spaced}" now', spaced, "basename"),
-            (f"Check `{spaced}`.", spaced, "basename"),
-            (f"Open {escaped_text} and read the first line", escaped, "basename"),
-            (f"Read {self.log} and compare the timestamps in {self.log}", self.log, "basename"),
-            (f"Check {self.log} against https://example.com/errors/1", self.log, "basename"),
+        escaped = str(self.logs / "second run.log").replace(" ", "\\ ")
+        for question, expected in (
+            (f"What failed in {self.log}?", "What failed in run.log?"),
+            (f"Inspect ({self.logs}) for timeouts", "Inspect (.) for timeouts"),
+            (f'Analyze "{spaced}" now', f'Analyze "{spaced.name}" now'),
+            (f"Check `{spaced}`.", "Check `worker's output [1].log`."),
+            (f"Open {escaped} and read the first line", 'Open "second run.log" and read the first line'),
+            (f"Read {self.log} and compare it with {self.logs / 'other.log'}",
+             "Read run.log and compare it with other.log"),
+            (f"Check {self.log} against https://example.com/errors/1", "Check run.log against https://example.com/errors/1"),
         ):
             with self.subTest(question=question):
-                path, scope = agent._select_log_input(question, self.cwd)
-                self.assertEqual(path, expected)
-                self.assertIn(hint, scope)
+                self.assertEqual(_relative_question(question, self.logs), expected)
 
-    def test_uses_launch_directory_for_relative_paths_and_general_questions(self):
+    def test_leaves_relative_paths_urls_and_general_questions_alone(self):
         for question in (
             "Is there a retry in run.log?",
             "Check sub/run.log for errors",
@@ -183,31 +182,18 @@ class LogInputSelectionTests(unittest.TestCase):
             "How are you?",
         ):
             with self.subTest(question=question):
-                path, scope = agent._select_log_input(question, self.cwd)
-                self.assertEqual(path, self.cwd)
-                self.assertIn("launch directory", scope)
+                self.assertEqual(_relative_question(question, self.logs), question)
 
-    def test_rejects_invalid_and_ambiguous_absolute_paths_without_falling_back(self):
-        file_link = self.logs / "link.log"
-        file_link.symlink_to(self.log)
-        parent_link = self.root / "alias"
-        parent_link.symlink_to(self.logs, target_is_directory=True)
-        pipe = self.logs / "pipe"
-        os.mkfifo(pipe)
+    def test_rejects_outside_paths_and_traversal_without_falling_back(self):
         for question, message in (
-            (f"Read {self.logs / 'missing.log'}", "existing absolute log file"),
-            (f"Read {file_link}", "without symlinks"),
-            (f"Read {parent_link / 'run.log'}", "without symbolic links"),
-            (f"Read {pipe}", "regular log file or directory"),
+            (f"Read {self.cwd / 'outside.log'}", "root-relative log path"),
             (f"Read {self.logs}/../logs/run.log", "without parent traversal"),
-            (f"Read {self.logs} and {self.log}", "one absolute log path"),
             (f'Read "{self.log}', "Close the quotes"),
-            ("Read / for all errors", "protected system and account paths"),
-            (f"Read /{self.log}", "absolute log path with no parent traversal"),
+            ("Read / for all errors", "root-relative log path"),
         ):
             with self.subTest(question=question):
                 with self.assertRaisesRegex(RuntimeError, message):
-                    agent._select_log_input(question, self.cwd)
+                    _relative_question(question, self.logs)
 
 
 class LogInputSessionTests(unittest.TestCase):
@@ -222,7 +208,7 @@ class LogInputSessionTests(unittest.TestCase):
             digest = sha256(os.fsencode(logs)).hexdigest()[:16]
             old = sessions / f"logs--{digest}--20200101T000000.000000Z.jsonl"
             old.write_text(
-                json.dumps({"type": "session", "working_directory": str(logs), "started_at": "2020-01-01"})
+                json.dumps({"type": "session", "version": SESSION_VERSION, "logs_root": str(logs), "started_at": "2020-01-01"})
                 + "\n"
                 + json.dumps({"type": "turn", "question": "Earlier?", "response": "Yes.", "status": "completed"})
                 + "\n",
@@ -232,14 +218,14 @@ class LogInputSessionTests(unittest.TestCase):
             client = Mock()
             factory = Mock(return_value=client)
 
-            def chat(stream_answer, session, exchanges, launch_dir):
+            def chat(stream_answer, session, exchanges, harness):
                 self.assertIs(stream_answer, client.stream_answer)
                 self.assertEqual(exchanges, [("Earlier?", "Yes.")])
-                self.assertEqual(launch_dir, logs)
+                self.assertIs(factory.call_args.kwargs["tools"], harness.tools)
                 self.assertEqual(Path(session.name).parent, sessions)
                 self.assertEqual(Path(session.name).stat().st_mode & 0o777, 0o600)
                 session.seek(0)
-                self.assertEqual(json.loads(session.readline())["working_directory"], str(logs))
+                self.assertEqual(json.loads(session.readline())["logs_root"], str(logs))
                 raise EOFError
 
             with (
@@ -248,13 +234,15 @@ class LogInputSessionTests(unittest.TestCase):
                 patch("session_store.harness_home", return_value=storage),
                 patch("agent.load_model_settings", return_value=agent.ModelSettings("claude", "test", "test")),
                 patch.dict(agent.CLIENTS, {"claude": factory}),
-                patch("agent.SRTWorker") as sandbox,
+                patch("harness.SRTWorker") as sandbox,
                 patch("agent.run_qna", side_effect=chat),
                 patch("builtins.print"),
             ):
                 self.assertEqual(agent.main([]), 1)
-            sandbox.assert_not_called()
-            factory.assert_called_once_with("test")
+            info = logs.stat()
+            sandbox.assert_called_once_with(logs, identity=(info.st_dev, info.st_ino))
+            sandbox.return_value.close.assert_called_once_with()
+            self.assertEqual(factory.call_args.args, ("test",))
             self.assertEqual(old.read_bytes(), previous)
 
     def test_main_rejects_removed_logs_flag(self):
@@ -264,57 +252,48 @@ class LogInputSessionTests(unittest.TestCase):
         self.assertEqual(exit_info.exception.code, 2)
         self.assertIn("unrecognized arguments: --logs", stderr.getvalue())
 
-    def test_each_question_gets_its_own_scope_and_worker(self):
+    def test_questions_reuse_the_session_worker_until_session_exit(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             logs = base / "logs"
             logs.mkdir()
             selected = logs / "run.log"
             selected.touch()
-            launch_dir = base / "launch"
-            launch_dir.mkdir()
-            alias = base / "alias"
-            alias.symlink_to(logs)
             questions = [
-                f"Analyze {selected}", f"Analyze {alias}", f"Check {logs}", "What about relative.log?",
+                f"Analyze {selected}", f"Analyze {base / 'outside'}", f"Check {logs}", "What about relative.log?",
             ]
-            file_worker, directory_worker, launch_worker = Mock(), Mock(), Mock()
-            workers = [file_worker, directory_worker, launch_worker]
+            worker = Mock()
+            worker.read.return_value = {"text": "test"}
+            worker.search_logs.return_value = {"matches": []}
 
-            def reply(messages, *, read_file):
-                if messages[-1]["content"] == questions[0]:
-                    self.assertIs(read_file, file_worker.read)
-                    self.assertIn("single file", messages[0]["content"])
-                    file_worker.close.assert_not_called()
-                    read_file("run.log", 0)
-                elif messages[-1]["content"] == questions[2]:
-                    self.assertIs(read_file, directory_worker.read)
-                    self.assertIn("log directory", messages[0]["content"])
-                    file_worker.close.assert_called_once_with()
-                    self.assertEqual(messages[-3]["content"], questions[0])
-                else:
-                    self.assertIs(read_file, launch_worker.read)
-                    self.assertIn("launch directory", messages[0]["content"])
-                    directory_worker.close.assert_called_once_with()
+            def reply(messages):
+                worker.close.assert_not_called()
+                turn = ToolTurn(session.tools)
+                if messages[-1]["content"] == "Analyze run.log":
+                    self.assertFalse(turn.run("read", {"path": "run.log"})[1])
+                elif messages[-1]["content"] == "Check .":
+                    self.assertEqual(messages[-3]["content"], "Analyze run.log")
+                    self.assertFalse(turn.run("search_logs", {"path": ".", "query": "retry"})[1])
+                self.assertNotIn(str(logs), str(messages))
                 yield "Done."
                 yield agent.TokenUsage(1, 2, 3)
 
             transcript = StringIO()
             with (
-                patch("agent.SRTWorker", side_effect=workers) as worker_factory,
+                patch("harness.SRTWorker", return_value=worker) as worker_factory,
                 patch("builtins.input", side_effect=[*questions, EOFError]),
                 patch("builtins.print") as output,
+                open_harness(logs) as session,
             ):
                 with self.assertRaises(EOFError):
-                    agent.run_qna(reply, transcript, [], launch_dir)
+                    agent.run_qna(reply, transcript, [], session)
 
-            self.assertEqual(worker_factory.call_args_list, [call(selected), call(logs), call(launch_dir)])
-            self.assertTrue(any("without symlinks" in args.args[0] for args in output.call_args_list if args.args))
-            file_worker.read.assert_called_once_with("run.log", 0)
-            directory_worker.read.assert_not_called()
-            launch_worker.read.assert_not_called()
-            for worker in workers:
-                worker.close.assert_called_once_with()
+            info = logs.stat()
+            worker_factory.assert_called_once_with(logs, identity=(info.st_dev, info.st_ino))
+            self.assertTrue(any("root-relative" in args.args[0] for args in output.call_args_list if args.args))
+            worker.read.assert_called_once_with("run.log", 0)
+            worker.search_logs.assert_called_once_with("retry", ".")
+            worker.close.assert_called_once_with()
             turns = [json.loads(line) for line in transcript.getvalue().splitlines()]
             self.assertEqual([turn["question"] for turn in turns], questions)
             self.assertEqual([turn["status"] for turn in turns], ["completed", "failed", "completed", "completed"])
@@ -329,7 +308,7 @@ class LogInputSessionTests(unittest.TestCase):
             f"Error code: 400 - {body}", response=Mock(status_code=400, headers={}), body=body,
         )
 
-        def reply(messages, *, read_file):
+        def reply(messages):
             if messages[-1]["content"] == "Analyze run.log":
                 raise error
             yield "Done."
@@ -337,13 +316,14 @@ class LogInputSessionTests(unittest.TestCase):
 
         transcript = StringIO()
         with (
-            patch("agent.SRTWorker"),
+            tempfile.TemporaryDirectory() as logs,
+            patch("harness.SRTWorker"),
             patch("builtins.input", side_effect=["Analyze run.log", "Try again", EOFError]),
             patch("sys.stderr", new_callable=StringIO) as stderr,
             patch("sys.stdout", new_callable=StringIO),
         ):
-            with self.assertRaises(EOFError):
-                agent.run_qna(reply, transcript, [], Path("/example/launch"))
+            with open_harness(Path(logs).resolve()) as session, self.assertRaises(EOFError):
+                agent.run_qna(reply, transcript, [], session)
 
         self.assertIn("BadRequestError", stderr.getvalue())
         self.assertIn("Error code: 400", stderr.getvalue())
@@ -357,17 +337,18 @@ class LogInputSessionTests(unittest.TestCase):
         transcript = StringIO()
         worker = Mock()
 
-        def reply(messages, *, read_file):
+        def reply(messages):
             yield "Thinking...\n"
             raise KeyboardInterrupt
 
         with (
-            patch("agent.SRTWorker", return_value=worker),
+            tempfile.TemporaryDirectory() as logs,
+            patch("harness.SRTWorker", return_value=worker),
             patch("builtins.input", return_value="Analyze run.log"),
             patch("builtins.print"),
         ):
-            with self.assertRaises(KeyboardInterrupt):
-                agent.run_qna(reply, transcript, [], Path("/example/launch"))
+            with open_harness(Path(logs).resolve()) as session, self.assertRaises(KeyboardInterrupt):
+                agent.run_qna(reply, transcript, [], session)
 
         worker.close.assert_called_once_with()
         self.assertEqual(json.loads(transcript.getvalue()), {
