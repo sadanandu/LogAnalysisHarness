@@ -225,15 +225,21 @@ def open_live_log_source(
     if selected_file is not None and (path.name != selected_file or path_parts(selected_file) != [selected_file]):
         raise ValueError("Provide a single log filename.")
     if sys.platform == "linux":
-        with open_log_source(path) as (fd, info):
-            if ((info.st_dev, info.st_ino) != (device, inode)
-                    or stat.S_ISREG(info.st_mode) != (selected_file is not None)):
+        nofollow_any = getattr(os, "O_NOFOLLOW_ANY", os.O_NOFOLLOW)
+        flags = (FILE_FLAGS if selected_file is not None else DIRECTORY_FLAGS) & ~os.O_NOFOLLOW
+        fd = os.open(path, flags | nofollow_any)
+        try:
+            info = os.fstat(fd)
+            is_expected_type = stat.S_ISREG if selected_file is not None else stat.S_ISDIR
+            if not is_expected_type(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode):
                 raise PermissionError("The approved log source changed during startup.")
             mount = _mount_identity(fd, info)
             if selected_file is not None:
                 yield LogFile(fd, selected_file)
             else:
                 yield LogDirectory(fd, mount)
+        finally:
+            os.close(fd)
         return
 
     nofollow_any = getattr(os, "O_NOFOLLOW_ANY", None)
