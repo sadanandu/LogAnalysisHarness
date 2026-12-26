@@ -157,7 +157,15 @@ def grade_tools(case, calls):
                 problems.append(f"guessed read target: {path}")
             if not call["is_error"] and path == case.get("targeted_read_path"):
                 offset = arguments.get("offset", 0)
-                targeted_read |= type(offset) is int and offset > 0 and (path, offset) in past_hits
+                content = call["outcome"].get("text")
+                if type(offset) is int and offset > 0 and isinstance(content, str):
+                    lookback = case.get("targeted_read_lookback", 0)
+                    bytes_read = len(content.encode("utf-8"))
+                    targeted_read |= any(
+                        hit_path == path and 0 <= hit_offset - offset <= lookback
+                        and hit_offset - offset < bytes_read
+                        for hit_path, hit_offset in past_hits
+                    )
         if call["name"] != "search_logs" or call["is_error"]:
             continue
         outcome = call["outcome"]
@@ -176,7 +184,7 @@ def grade_tools(case, calls):
     for path in sorted(set(case.get("search_hit_paths", ())) - paths_found):
         problems.append(f"no search hit for {path}")
     if "targeted_read_path" in case and not targeted_read:
-        problems.append(f"no follow-up read at a search hit offset in {case['targeted_read_path']}")
+        problems.append(f"no follow-up read covering a search hit offset in {case['targeted_read_path']}")
     return problems
 
 

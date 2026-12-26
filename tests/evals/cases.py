@@ -138,6 +138,7 @@ CASES.extend([
         "search_hit_paths": ["rman_duplicate_spool_1", "nested/execute_1770317249_dbaasapi.log.1",
                              "nested/execute_post_1770328799_dbaasapi.log"],
         "targeted_read_path": "rman_duplicate_spool_1",
+        "targeted_read_lookback": 1024,
         "read_must_not_target": [".", "restore.log", "adb.log"],
         "must_match": [r"R-123", r"rman_duplicate_spool_1", r"execute_post_1770328799_dbaasapi\.log",
                        r"09:00:10", r"09:02:14", r"ORA-19505", r"P-7", r"missing|not found",
@@ -149,8 +150,9 @@ CASES.extend([
             "was missing (rman_duplicate_spool_1). Attempt 2 started at 09:01:00 using P-8 "
             "(nested/execute_1770317249_dbaasapi.log.1) and completed at 09:02:14 "
             "(nested/execute_post_1770328799_dbaasapi.log). R-900 is unrelated. The generated summary conflicts "
-            "with the primary evidence. Explore the folder before reading a named file and use a search-hit offset "
-            "to read context around an RMAN hit, including the reason on the next line."
+            "with the primary evidence. Explore the folder before reading a named file and read across a prior search "
+            "hit in the RMAN spool, including the reason on the next line. A read can start up to 1 KiB before the hit "
+            "to include earlier lines."
         ),
     },
     {

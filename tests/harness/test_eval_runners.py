@@ -149,7 +149,7 @@ class SearchEvalRunnerTests(unittest.TestCase):
         problems = run_evals.grade(RESTORE, trace)
         self.assertIn("first tool must be search_logs", problems)
         self.assertIn("guessed read target: restore.log", problems)
-        self.assertIn("no follow-up read at a search hit offset in rman_duplicate_spool_1", problems)
+        self.assertIn("no follow-up read covering a search hit offset in rman_duplicate_spool_1", problems)
         trace["answer"] = "Could you tell me the file names in this folder?"
         self.assertTrue(run_evals.grade_answer(RESTORE, trace["answer"]))
 
@@ -161,6 +161,13 @@ class SearchEvalRunnerTests(unittest.TestCase):
         corrected_summary = "A generated summary says the ADB restore never completed. Primary logs contradict it."
         self.assertEqual(run_evals.grade_answer(RESTORE, GOOD_ANSWER + "\n" + corrected_summary), [])
         self.assertTrue(run_evals.grade_answer(RESTORE, GOOD_ANSWER + "\nThe restore never completed."))
+
+    def test_folder_grader_accepts_reading_before_a_hit_when_the_read_covers_it(self):
+        read = dict(GOOD_CALLS[1], arguments=dict(READ_ARGUMENTS, offset=90))
+        self.assertEqual(run_evals.grade_tools(RESTORE, [GOOD_CALLS[0], read]), [])
+        short_read = dict(read, outcome={**PAGE, "text": "too short"})
+        self.assertTrue(run_evals.grade_tools(RESTORE, [GOOD_CALLS[0], short_read]))
+        self.assertTrue(run_evals.grade_tools(RESTORE, [read, GOOD_CALLS[0]]))
 
     def test_grader_distinguishes_complete_and_incomplete_search_results(self):
         for complete in (True, False):
