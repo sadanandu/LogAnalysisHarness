@@ -56,8 +56,8 @@ class SandboxWorkerTests(unittest.TestCase):
             patch("file_sandbox._trusted_path", side_effect=lambda path, _root: path),
             patch("file_sandbox.os.readlink", side_effect=lambda path, **kwargs:
                   "net:[18]" if path == "/proc/self/ns/net" else real_readlink(path, **kwargs)),
-            patch("linux_sandbox.linux_runtime_paths", return_value={lib}),
-            patch("linux_sandbox._reject_nested_mounts") as nested,
+            patch("file_sandbox._linux_runtime_paths", return_value={lib}),
+            patch("file_sandbox._reject_nested_mounts") as nested,
             patch("file_sandbox.TemporaryDirectory", side_effect=self._worker_temporary_directory),
             patch("file_sandbox.subprocess.run", side_effect=[
                 SimpleNamespace(stdout=b"v22.12.0\n"), SimpleNamespace(stdout=b"0.0.84\n")

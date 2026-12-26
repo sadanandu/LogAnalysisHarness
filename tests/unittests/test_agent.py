@@ -9,13 +9,15 @@ import warnings
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from anthropic import BadRequestError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import agent  # noqa: E402
+from harness import _relative_question, open_harness  # noqa: E402
+from tool_dispatch import ToolTurn  # noqa: E402
 from session_store import SESSION_VERSION  # noqa: E402
 
 
@@ -168,7 +170,7 @@ class LogInputSelectionTests(unittest.TestCase):
             (f"Check {self.log} against https://example.com/errors/1", "Check run.log against https://example.com/errors/1"),
         ):
             with self.subTest(question=question):
-                self.assertEqual(agent._relative_question(question, self.logs), expected)
+                self.assertEqual(_relative_question(question, self.logs), expected)
 
     def test_leaves_relative_paths_urls_and_general_questions_alone(self):
         for question in (
@@ -180,7 +182,7 @@ class LogInputSelectionTests(unittest.TestCase):
             "How are you?",
         ):
             with self.subTest(question=question):
-                self.assertEqual(agent._relative_question(question, self.logs), question)
+                self.assertEqual(_relative_question(question, self.logs), question)
 
     def test_rejects_outside_paths_and_traversal_without_falling_back(self):
         for question, message in (
@@ -191,7 +193,7 @@ class LogInputSelectionTests(unittest.TestCase):
         ):
             with self.subTest(question=question):
                 with self.assertRaisesRegex(RuntimeError, message):
-                    agent._relative_question(question, self.logs)
+                    _relative_question(question, self.logs)
 
 
 class LogInputSessionTests(unittest.TestCase):
@@ -216,10 +218,10 @@ class LogInputSessionTests(unittest.TestCase):
             client = Mock()
             factory = Mock(return_value=client)
 
-            def chat(stream_answer, session, exchanges, root):
+            def chat(stream_answer, session, exchanges, harness):
                 self.assertIs(stream_answer, client.stream_answer)
                 self.assertEqual(exchanges, [("Earlier?", "Yes.")])
-                self.assertEqual(root.path, logs)
+                self.assertIs(factory.call_args.kwargs["tools"], harness.tools)
                 self.assertEqual(Path(session.name).parent, sessions)
                 self.assertEqual(Path(session.name).stat().st_mode & 0o777, 0o600)
                 session.seek(0)
@@ -232,13 +234,15 @@ class LogInputSessionTests(unittest.TestCase):
                 patch("session_store.harness_home", return_value=storage),
                 patch("agent.load_model_settings", return_value=agent.ModelSettings("claude", "test", "test")),
                 patch.dict(agent.CLIENTS, {"claude": factory}),
-                patch("agent.SRTWorker") as sandbox,
+                patch("harness.SRTWorker") as sandbox,
                 patch("agent.run_qna", side_effect=chat),
                 patch("builtins.print"),
             ):
                 self.assertEqual(agent.main([]), 1)
-            sandbox.assert_not_called()
-            factory.assert_called_once_with("test")
+            info = logs.stat()
+            sandbox.assert_called_once_with(logs, identity=(info.st_dev, info.st_ino))
+            sandbox.return_value.close.assert_called_once_with()
+            self.assertEqual(factory.call_args.args, ("test",))
             self.assertEqual(old.read_bytes(), previous)
 
     def test_main_rejects_removed_logs_flag(self):
@@ -248,7 +252,7 @@ class LogInputSessionTests(unittest.TestCase):
         self.assertEqual(exit_info.exception.code, 2)
         self.assertIn("unrecognized arguments: --logs", stderr.getvalue())
 
-    def test_questions_keep_the_session_root_and_each_worker_closes(self):
+    def test_questions_reuse_the_session_worker_until_session_exit(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             logs = base / "logs"
@@ -258,37 +262,38 @@ class LogInputSessionTests(unittest.TestCase):
             questions = [
                 f"Analyze {selected}", f"Analyze {base / 'outside'}", f"Check {logs}", "What about relative.log?",
             ]
-            workers = [Mock(), Mock(), Mock()]
-            workers[0].read.return_value = {"text": "test"}
+            worker = Mock()
+            worker.read.return_value = {"text": "test"}
+            worker.search_logs.return_value = {"matches": []}
 
-            def reply(messages, *, read_file, search_logs):
+            def reply(messages):
+                worker.close.assert_not_called()
+                turn = ToolTurn(session.tools)
                 if messages[-1]["content"] == "Analyze run.log":
-                    workers[0].close.assert_not_called()
-                    read_file("run.log", 0)
+                    self.assertFalse(turn.run("read", {"path": "run.log"})[1])
                 elif messages[-1]["content"] == "Check .":
-                    workers[0].close.assert_called_once_with()
                     self.assertEqual(messages[-3]["content"], "Analyze run.log")
-                else:
-                    workers[1].close.assert_called_once_with()
+                    self.assertFalse(turn.run("search_logs", {"path": ".", "query": "retry"})[1])
                 self.assertNotIn(str(logs), str(messages))
                 yield "Done."
                 yield agent.TokenUsage(1, 2, 3)
 
             transcript = StringIO()
             with (
-                patch("agent.SRTWorker", side_effect=workers) as worker_factory,
+                patch("harness.SRTWorker", return_value=worker) as worker_factory,
                 patch("builtins.input", side_effect=[*questions, EOFError]),
                 patch("builtins.print") as output,
+                open_harness(logs) as session,
             ):
                 with self.assertRaises(EOFError):
-                    agent.run_qna(reply, transcript, [], logs)
+                    agent.run_qna(reply, transcript, [], session)
 
             info = logs.stat()
-            self.assertEqual(worker_factory.call_args_list, [call(logs, identity=(info.st_dev, info.st_ino))] * 3)
+            worker_factory.assert_called_once_with(logs, identity=(info.st_dev, info.st_ino))
             self.assertTrue(any("root-relative" in args.args[0] for args in output.call_args_list if args.args))
-            workers[0].read.assert_called_once_with("run.log", 0)
-            for worker in workers:
-                worker.close.assert_called_once_with()
+            worker.read.assert_called_once_with("run.log", 0)
+            worker.search_logs.assert_called_once_with("retry", ".")
+            worker.close.assert_called_once_with()
             turns = [json.loads(line) for line in transcript.getvalue().splitlines()]
             self.assertEqual([turn["question"] for turn in turns], questions)
             self.assertEqual([turn["status"] for turn in turns], ["completed", "failed", "completed", "completed"])
@@ -303,7 +308,7 @@ class LogInputSessionTests(unittest.TestCase):
             f"Error code: 400 - {body}", response=Mock(status_code=400, headers={}), body=body,
         )
 
-        def reply(messages, *, read_file, search_logs):
+        def reply(messages):
             if messages[-1]["content"] == "Analyze run.log":
                 raise error
             yield "Done."
@@ -312,13 +317,13 @@ class LogInputSessionTests(unittest.TestCase):
         transcript = StringIO()
         with (
             tempfile.TemporaryDirectory() as logs,
-            patch("agent.SRTWorker"),
+            patch("harness.SRTWorker"),
             patch("builtins.input", side_effect=["Analyze run.log", "Try again", EOFError]),
             patch("sys.stderr", new_callable=StringIO) as stderr,
             patch("sys.stdout", new_callable=StringIO),
         ):
-            with self.assertRaises(EOFError):
-                agent.run_qna(reply, transcript, [], Path(logs).resolve())
+            with open_harness(Path(logs).resolve()) as session, self.assertRaises(EOFError):
+                agent.run_qna(reply, transcript, [], session)
 
         self.assertIn("BadRequestError", stderr.getvalue())
         self.assertIn("Error code: 400", stderr.getvalue())
@@ -332,18 +337,18 @@ class LogInputSessionTests(unittest.TestCase):
         transcript = StringIO()
         worker = Mock()
 
-        def reply(messages, *, read_file, search_logs):
+        def reply(messages):
             yield "Thinking...\n"
             raise KeyboardInterrupt
 
         with (
             tempfile.TemporaryDirectory() as logs,
-            patch("agent.SRTWorker", return_value=worker),
+            patch("harness.SRTWorker", return_value=worker),
             patch("builtins.input", return_value="Analyze run.log"),
             patch("builtins.print"),
         ):
-            with self.assertRaises(KeyboardInterrupt):
-                agent.run_qna(reply, transcript, [], Path(logs).resolve())
+            with open_harness(Path(logs).resolve()) as session, self.assertRaises(KeyboardInterrupt):
+                agent.run_qna(reply, transcript, [], session)
 
         worker.close.assert_called_once_with()
         self.assertEqual(json.loads(transcript.getvalue()), {

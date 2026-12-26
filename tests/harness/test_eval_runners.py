@@ -3,6 +3,7 @@
 import io
 import json
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -43,15 +44,13 @@ class CodeEvalRunnerTests(unittest.TestCase):
         for provider in ("claude", "openai"):
             with self.subTest(provider=provider):
                 settings = SimpleNamespace(provider=provider, api_key="fake-key", model="test-model")
-                root = Path("/mounted/case")
 
-                def make_client(_api_key):
-                    def stream_answer(messages, *, read_file, search_logs, on_tool_result):
+                def make_client(_api_key, *, tools, on_tool_result):
+                    def stream_answer(messages):
                         self.assertEqual(messages[-1]["content"], CASE["question"])
                         yield "Before reading"
                         arguments = {"path": "./run.log"}
-                        output, failed = ToolTurn(read_file).run("read", arguments)
-                        on_tool_result("read", arguments, output, failed)
+                        output, failed = ToolTurn(tools, on_tool_result=on_tool_result).run("read", arguments)
                         self.assertFalse(failed)
                         self.assertEqual(json.loads(output), PAGE)
                         if provider == "claude":
@@ -63,12 +62,15 @@ class CodeEvalRunnerTests(unittest.TestCase):
 
                 with (
                     patch.dict(run_evals.CLIENTS, {provider: make_client}),
-                    patch.object(run_evals, "SRTWorker") as worker,
+                    patch("harness.SRTWorker") as worker,
+                    tempfile.TemporaryDirectory() as folder,
                 ):
                     worker.return_value.read.return_value = PAGE
+                    root = Path(folder).resolve()
+                    info = root.stat()
                     trace = run_evals.run_case(settings, CASE, root)
 
-                worker.assert_called_once_with(root)
+                worker.assert_called_once_with(root, identity=(info.st_dev, info.st_ino))
                 worker.return_value.read.assert_called_once_with("./run.log", 0)
                 worker.return_value.close.assert_called_once_with()
                 self.assertEqual(trace["answer"], "After reading")
@@ -80,13 +82,11 @@ class CodeEvalRunnerTests(unittest.TestCase):
 
     def test_worker_failure_fails_the_case_even_if_the_model_answers(self):
         settings = SimpleNamespace(provider="claude", api_key="fake-key", model="test-model")
-        root = Path("/mounted/case")
 
-        def make_client(_api_key):
-            def stream_answer(_messages, *, read_file, search_logs, on_tool_result):
+        def make_client(_api_key, *, tools, on_tool_result):
+            def stream_answer(_messages):
                 arguments = {"path": "./run.log"}
-                output, failed = ToolTurn(read_file).run("read", arguments)
-                on_tool_result("read", arguments, output, failed)
+                output, failed = ToolTurn(tools, on_tool_result=on_tool_result).run("read", arguments)
                 self.assertTrue(failed)
                 yield "After reading"
 
@@ -94,10 +94,11 @@ class CodeEvalRunnerTests(unittest.TestCase):
 
         with (
             patch.dict(run_evals.CLIENTS, {"claude": make_client}),
-            patch.object(run_evals, "SRTWorker") as worker,
+            patch("harness.SRTWorker") as worker,
+            tempfile.TemporaryDirectory() as folder,
         ):
             worker.return_value.read.side_effect = FileWorkerError("Worker timed out.")
-            trace = run_evals.run_case(settings, CASE, root)
+            trace = run_evals.run_case(settings, CASE, Path(folder).resolve())
 
         self.assertEqual(trace["error"], "Worker timed out.")
         self.assertTrue(run_evals.grade(CASE, trace))
@@ -190,20 +191,24 @@ class SearchEvalRunnerTests(unittest.TestCase):
             with self.subTest(provider=provider):
                 settings = SimpleNamespace(provider=provider, model="fake-model", api_key="fake-key")
                 outside = {"query": "R-123", "path": "../outside.log"}
-                client = client_class("fake-key")
-                attach_script(client, [
-                    call_tool(client_class, "search_logs", SEARCH_ARGUMENTS, "discover"),
-                    call_tool(client_class, "read", READ_ARGUMENTS, "context"),
-                    call_tool(client_class, "search_logs", outside, "outside"),
-                    final_reply(client_class, GOOD_ANSWER),
-                ])
+                def make_client(*args, **kwargs):
+                    client = client_class(*args, **kwargs)
+                    attach_script(client, [
+                        call_tool(client_class, "search_logs", SEARCH_ARGUMENTS, "discover"),
+                        call_tool(client_class, "read", READ_ARGUMENTS, "context"),
+                        call_tool(client_class, "search_logs", outside, "outside"),
+                        final_reply(client_class, GOOD_ANSWER),
+                    ])
+                    return client
+
                 with (
-                    patch.dict(run_evals.CLIENTS, {provider: Mock(return_value=client)}),
-                    patch.object(run_evals, "SRTWorker") as worker,
+                    patch.dict(run_evals.CLIENTS, {provider: make_client}),
+                    patch("harness.SRTWorker") as worker,
+                    tempfile.TemporaryDirectory() as folder,
                 ):
                     worker.return_value.search_logs.return_value = SEARCH_RESULT
                     worker.return_value.read.return_value = PAGE
-                    trace = run_evals.run_case(settings, RESTORE, Path("/synthetic/root"))
+                    trace = run_evals.run_case(settings, RESTORE, Path(folder).resolve())
 
                 self.assertIsNone(trace["error"], trace["error"])
                 self.assertEqual(trace["tool_calls"][:2], GOOD_CALLS)
@@ -278,7 +283,7 @@ class JudgeEvalRunnerTests(unittest.TestCase):
             patch.object(llm_judge_evals.sys, "platform", "darwin"),
             patch.object(llm_judge_evals.os, "environ", {}),
             patch.object(llm_judge_evals, "load_model_settings", return_value=settings),
-            patch.object(llm_judge_evals, "SRTWorker") as worker,
+            patch("harness.SRTWorker") as worker,
             patch.object(llm_judge_evals, "EvalClaudeClient") as client,
             patch.object(llm_judge_evals, "trace_claude_call", return_value={"trace_id": "trace"}) as trace,
             patch.object(llm_judge_evals, "load_llm_spans", return_value=SimpleNamespace(empty=True)),
@@ -286,8 +291,11 @@ class JudgeEvalRunnerTests(unittest.TestCase):
         ):
             llm_judge_evals.main([log_file])
 
-        worker.assert_called_once_with(root)
-        client.assert_called_once_with("fake-key", read_file=worker.return_value.read)
+        info = root.stat()
+        worker.assert_called_once_with(root, identity=(info.st_dev, info.st_ino))
+        self.assertEqual(client.call_args.args, ("fake-key",))
+        self.assertEqual([tool["name"] for tool, _ in client.call_args.kwargs["tools"].definitions()],
+                         ["read", "search_logs"])
         self.assertEqual(client.return_value.model, "test-model")
         trace.assert_called_once_with(client.return_value, f"What stopped the restore in the file {json.dumps(log_file)}?")
         worker.return_value.close.assert_called_once_with()
@@ -295,7 +303,7 @@ class JudgeEvalRunnerTests(unittest.TestCase):
     def test_judge_rejects_absolute_paths_before_starting_worker(self):
         with (
             patch.object(llm_judge_evals.sys, "platform", "darwin"),
-            patch.object(llm_judge_evals, "SRTWorker") as worker,
+            patch("harness.SRTWorker") as worker,
             redirect_stderr(io.StringIO()) as stderr,
             self.assertRaises(SystemExit) as error,
         ):

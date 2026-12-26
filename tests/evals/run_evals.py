@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent import CLIENTS, ModelSettings, load_model_settings  # noqa: E402
 from cases import CASES  # noqa: E402
-from file_sandbox import FileWorkerError, SRTWorker  # noqa: E402
+from harness import open_harness  # noqa: E402
 from providers import TokenUsage  # noqa: E402
 from session_store import harness_home  # noqa: E402
 
@@ -72,23 +72,11 @@ def run_case(settings, case, log_root):
         })
         trace["answer"] = ""  # Retain the answer after the last tool call.
 
-    with closing(SRTWorker(log_root)) as worker:
-        def invoke(operation, *args):
-            try:
-                return operation(*args)
-            except FileWorkerError as error:
-                trace["error"] = str(error)
-                raise
-
-        client = CLIENTS[settings.provider](settings.api_key)
-        client.model = settings.model
-        try:
-            stream = client.stream_answer(
-                messages,
-                read_file=lambda path, offset: invoke(worker.read, path, offset),
-                search_logs=lambda query, path: invoke(worker.search_logs, query, path),
-                on_tool_result=observe_tool,
-            )
+    try:
+        with open_harness(log_root) as session:
+            client = CLIENTS[settings.provider](settings.api_key, tools=session.tools, on_tool_result=observe_tool)
+            client.model = settings.model
+            stream = client.stream_answer(messages)
             finished = False
             with closing(stream):
                 for event in stream:
@@ -102,10 +90,11 @@ def run_case(settings, case, log_root):
                         continue
                     if event != "Thinking...\n":
                         trace["answer"] += event
+            trace["error"] = session.worker_error
             if not finished and not trace["error"]:
                 trace["error"] = "The model stream ended before reporting completion."
-        except Exception as error:
-            trace["error"] = f"{type(error).__name__}: {error}"
+    except Exception as error:
+        trace["error"] = f"{type(error).__name__}: {error}"
     trace["answer"] = trace["answer"].strip()
     trace["seconds"] = round(time.monotonic() - started, 1)
     return trace

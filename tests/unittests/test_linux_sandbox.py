@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-import linux_sandbox  # noqa: E402
+import file_sandbox  # noqa: E402
 from file_worker import _no_network_filter  # noqa: E402
 
 
@@ -32,32 +32,32 @@ class LinuxSandboxTests(unittest.TestCase):
         self.seccomp.touch(mode=0o700)
 
     def test_missing_bubblewrap_does_not_resolve_libraries(self):
-        with (patch.object(linux_sandbox, "which",
+        with (patch.object(file_sandbox, "which",
                            side_effect=lambda command, **kwargs: None if command == "bwrap" else f"/usr/bin/{command}"),
-              patch.object(linux_sandbox.subprocess, "run") as ldd,
+              patch.object(file_sandbox.subprocess, "run") as ldd,
               self.assertRaisesRegex(ValueError, "Bubblewrap")):
-            linux_sandbox.linux_runtime_paths(self.python, self.stdlib, self.runtime)
+            file_sandbox._linux_runtime_paths(self.python, self.stdlib, self.runtime)
         ldd.assert_not_called()
 
     def test_missing_packaged_srt_seccomp_does_not_resolve_libraries(self):
         runtime = self.root / "missing" / "dist" / "cli.js"
-        with (patch.object(linux_sandbox, "which", side_effect=lambda command, **kwargs: f"/usr/bin/{command}"),
-              patch.object(linux_sandbox.subprocess, "run") as ldd,
+        with (patch.object(file_sandbox, "which", side_effect=lambda command, **kwargs: f"/usr/bin/{command}"),
+              patch.object(file_sandbox.subprocess, "run") as ldd,
               self.assertRaisesRegex(ValueError, "packaged x86-64 seccomp helper")):
-            linux_sandbox.linux_runtime_paths(self.python, self.stdlib, runtime)
+            file_sandbox._linux_runtime_paths(self.python, self.stdlib, runtime)
         ldd.assert_not_called()
 
     def test_nested_mount_requires_path_component_match_and_decodes_mountinfo(self):
         source = b"/path/input logs"
         ordinary = b"1 2 3:4 / /path/input\\040logs-other rw - ext4 /dev/sda rw\n"
         attached = b"2 1 3:4 / /path/input\\040logs/nested rw - ext4 /dev/sda rw\n"
-        with (patch.object(linux_sandbox.os, "readlink", return_value=source),
+        with (patch.object(file_sandbox.os, "readlink", return_value=source),
               patch("builtins.open", return_value=io.BytesIO(ordinary))):
-            linux_sandbox._reject_nested_mounts(8)
-        with (patch.object(linux_sandbox.os, "readlink", return_value=source),
+            file_sandbox._reject_nested_mounts(8)
+        with (patch.object(file_sandbox.os, "readlink", return_value=source),
               patch("builtins.open", return_value=io.BytesIO(ordinary + attached)),
               self.assertRaisesRegex(ValueError, "nested mount")):
-            linux_sandbox._reject_nested_mounts(8)
+            file_sandbox._reject_nested_mounts(8)
 
     def test_only_resolved_loader_and_named_libraries_are_bound(self):
         libraries = self.root / "runtime" / "lib"
@@ -66,10 +66,10 @@ class LinuxSandboxTests(unittest.TestCase):
         libc.touch()
         loader = Path("/usr/lib64/ld-linux-x86-64.so.2")
         listing = (f"\tlinux-vdso.so.1 (0x123)\n\tlibc.so.6 => {libc} (0x456)\n\t{loader} (0x789)\n")
-        with (patch.object(linux_sandbox, "which", side_effect=lambda command, **kwargs: f"/usr/bin/{command}"),
-              patch.object(linux_sandbox.subprocess, "run", return_value=SimpleNamespace(stdout=listing)) as run,
+        with (patch.object(file_sandbox, "which", side_effect=lambda command, **kwargs: f"/usr/bin/{command}"),
+              patch.object(file_sandbox.subprocess, "run", return_value=SimpleNamespace(stdout=listing)) as run,
               patch.object(Path, "resolve", autospec=True, side_effect=lambda path, strict: path)):
-            self.assertEqual(linux_sandbox.linux_runtime_paths(self.python, self.stdlib, self.runtime),
+            self.assertEqual(file_sandbox._linux_runtime_paths(self.python, self.stdlib, self.runtime),
                              {libc, loader, self.seccomp, Path("/usr/bin/bash"), Path("/usr/bin/socat")})
             self.assertEqual([call.args[0] for call in run.call_args_list],
                              [["/usr/bin/ldd", binary] for binary in
@@ -77,10 +77,10 @@ class LinuxSandboxTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
 
     def test_unresolved_python_dependency_fails_closed(self):
-        with (patch.object(linux_sandbox, "which", side_effect=lambda command, **kwargs: f"/usr/bin/{command}"),
-              patch.object(linux_sandbox.subprocess, "run", return_value=SimpleNamespace(stdout="lib.so => not found")),
+        with (patch.object(file_sandbox, "which", side_effect=lambda command, **kwargs: f"/usr/bin/{command}"),
+              patch.object(file_sandbox.subprocess, "run", return_value=SimpleNamespace(stdout="lib.so => not found")),
               self.assertRaisesRegex(ValueError, "library was not found")):
-            linux_sandbox.linux_runtime_paths(self.python, self.stdlib, self.runtime)
+            file_sandbox._linux_runtime_paths(self.python, self.stdlib, self.runtime)
 
     def test_seccomp_blocks_network_syscalls_and_alternate_abis(self):
         # Evaluate the small BPF program against synthetic seccomp_data inputs.

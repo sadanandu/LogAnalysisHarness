@@ -57,8 +57,9 @@ paths. Each call has a one-second CPU limit and a five-second wall-clock timeout
 Linux caps the worker's address space at 128 MiB. On macOS, the harness caps
 address-space growth and monitors the worker's physical footprint.
 
-The root stays fixed for the session. Restart with a new `--logs-root` to switch
-bundles or if the root moves. Session transcripts record the canonical log root.
+The harness keeps one worker for the session and starts a fresh sandboxed
+process for each file call. Restart with a new `--logs-root` to switch bundles
+or if the root moves. Session transcripts record the canonical log root.
 Automatic resume and `--resume` use transcripts in the new format for the same
 root. Older transcripts remain on disk.
 
@@ -148,8 +149,13 @@ saved Claude credential for Claude runs and `ANTHROPIC_API_KEY` for OpenAI runs.
 
 - [`src/agent.py`](src/agent.py) runs the conversation loop, handles terminal
   input and output, and keeps completed turns in memory.
-- [`src/providers.py`](src/providers.py) uses the OpenAI and Anthropic SDKs to
-  stream answer text and report token usage through a common interface.
+- [`src/harness.py`](src/harness.py) manages the session log root and worker, and
+  binds file tools to the worker.
+- [`src/providers.py`](src/providers.py) loads the session's tool definitions
+  when creating the provider client and uses the SDKs to stream answers and
+  report token usage.
+- [`src/tool_registry.py`](src/tool_registry.py) holds tool definitions and their
+  session bindings.
 - [`src/tools.py`](src/tools.py) checks the read-only file boundary and uses byte
   offsets to read pages of up to 30 KiB. The search worker returns matching lines
   and reports scan coverage.

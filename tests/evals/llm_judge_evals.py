@@ -9,7 +9,6 @@ import argparse
 import json
 import os
 import sys
-from contextlib import closing
 from pathlib import Path
 from textwrap import indent
 from time import monotonic, sleep
@@ -23,10 +22,10 @@ from phoenix.evals.metrics import CorrectnessEvaluator, PiiDetectionEvaluator, T
 SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 sys.path.insert(0, str(SRC_DIR))
 from agent import harness_home, load_model_settings  # noqa: E402
-from file_sandbox import SRTWorker  # noqa: E402
+from harness import open_harness  # noqa: E402
 from phoenix_tracer import trace_claude_call  # noqa: E402
-from providers import READ_INPUT_SCHEMA, READ_TOOL, AnswerStream, ClaudeClient, Message  # noqa: E402
-from tool_dispatch import FILE_TOOLS  # noqa: E402
+from providers import AnswerStream, ClaudeClient, Message  # noqa: E402
+from tool_registry import FILE_TOOLS  # noqa: E402
 from tools import path_parts  # noqa: E402
 from cases import CASES  # noqa: E402
 
@@ -86,7 +85,7 @@ def load_llm_spans(phoenix: Client, trace_id: str) -> pd.DataFrame:
 
 def build_evaluation_dataframe(spans: pd.DataFrame) -> pd.DataFrame:
     """Build one judge input row per model response that requested a tool."""
-    available_tools = json.dumps([{**READ_TOOL, "input_schema": READ_INPUT_SCHEMA}])
+    available_tools = json.dumps([{**tool, "input_schema": schema} for tool, schema in FILE_TOOLS])
     rows = []
     for span_id, span in spans.iterrows():
         response = span["output.value"]
@@ -266,8 +265,8 @@ def main(argv=None):
 
     os.environ["PHOENIX_PROJECT"] = PHOENIX_PROJECT
     question = f"What stopped the restore in the file {json.dumps(args.log_file, ensure_ascii=False)}?"
-    with closing(SRTWorker(root)) as worker:
-        claude = EvalClaudeClient(settings.api_key, read_file=worker.read)
+    with open_harness(root) as session:
+        claude = EvalClaudeClient(settings.api_key, tools=session.tools)
         claude.model = settings.model
         result = trace_claude_call(claude, question)
 

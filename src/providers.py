@@ -1,6 +1,6 @@
 """Streaming clients for the OpenAI and Claude APIs."""
 
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -8,7 +8,8 @@ import anthropic
 import openai
 
 from phoenix_tracer import mark_failed, set_span_value, trace_span
-from tool_dispatch import FILE_TOOLS, READ_INPUT_SCHEMA, READ_TOOL, ObserveToolResult, ReadFile, SearchLogs, ToolTurn
+from tool_dispatch import ObserveToolResult, ToolTurn
+from tool_registry import ToolRegistry
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -85,29 +86,33 @@ class OpenAIClient:
 
     model = "gpt-5.4-mini"
 
-    def __init__(self, api_key: str, *, read_file: Optional[ReadFile] = None):
+    def __init__(
+        self, api_key: str, *, tools: Optional[ToolRegistry] = None,
+        on_tool_result: Optional[ObserveToolResult] = None,
+    ):
         """Create the OpenAI SDK client with a 60-second timeout and no retries."""
-        self.read_file = read_file
+        self.tool_registry = tools if tools is not None else ToolRegistry()
+        self.on_tool_result = on_tool_result
+        self.tool_specs = [
+            {"type": "function", **tool, "parameters": schema, "strict": False}
+            for tool, schema in self.tool_registry.definitions()
+        ]
         self.client = openai.OpenAI(
             api_key=api_key,
             timeout=60.0,
             max_retries=0,
         )
 
-    def stream_answer(
-        self, messages: list[Message], *, read_file: Optional[ReadFile] = None,
-        search_logs: Optional[SearchLogs] = None, on_tool_result: Optional[ObserveToolResult] = None,
-    ) -> AnswerStream:
-        """Stream OpenAI answer text, handle file-read calls, and yield total token usage."""
+    def stream_answer(self, messages: list[Message]) -> AnswerStream:
+        """Stream OpenAI answer text, handle registered tool calls, and yield total token usage."""
         request_items = list(messages)
-        tools = ToolTurn(self.read_file if read_file is None else read_file,
-                         search_logs=search_logs, on_tool_result=on_tool_result)
+        tools = ToolTurn(self.tool_registry, on_tool_result=self.on_tool_result)
         total = TokenUsage(0, 0, 0)
         options = {
-            "tools": [{"type": "function", **tool, "parameters": schema, "strict": False} for tool, schema in (FILE_TOOLS if search_logs else FILE_TOOLS[:1])],
             "include": ["reasoning.encrypted_content"],
-            "parallel_tool_calls": False,
         }
+        if self.tool_specs:
+            options.update(tools=self.tool_specs, parallel_tool_calls=False)
 
         try:
             has_text = False
@@ -193,9 +198,17 @@ class ClaudeClient:
 
     model = "claude-haiku-5-5"
 
-    def __init__(self, api_key: str, *, read_file: Optional[ReadFile] = None):
+    def __init__(
+        self, api_key: str, *, tools: Optional[ToolRegistry] = None,
+        on_tool_result: Optional[ObserveToolResult] = None,
+    ):
         """Create the Anthropic SDK client with an auth token, timeout, and no retries."""
-        self.read_file = read_file
+        self.tool_registry = tools if tools is not None else ToolRegistry()
+        self.on_tool_result = on_tool_result
+        self.tool_specs = [
+            {**tool, "input_schema": schema}
+            for tool, schema in self.tool_registry.definitions()
+        ]
         self.client = anthropic.Anthropic(
             auth_token=api_key,
             timeout=60.0,
@@ -210,11 +223,8 @@ class ClaudeClient:
                 return "I cannot answer that question because it contains sensitive information."
         return message
 
-    def stream_answer(
-        self, messages: list[Message], *, read_file: Optional[ReadFile] = None,
-        search_logs: Optional[SearchLogs] = None, on_tool_result: Optional[ObserveToolResult] = None,
-    ) -> AnswerStream:
-        """Stream Claude answer text, handle file-read calls, and yield total token usage."""
+    def stream_answer(self, messages: list[Message]) -> AnswerStream:
+        """Stream Claude answer text, handle registered tool calls, and yield total token usage."""
         system_prompt: Union[str, anthropic.Omit] = anthropic.omit
         if messages and messages[0]["role"] == "system":
             system_prompt = messages[0]["content"]
@@ -222,13 +232,11 @@ class ClaudeClient:
 
         request_messages = list(messages)
         total = TokenUsage(0, 0, 0)
-        tools = ToolTurn(self.read_file if read_file is None else read_file,
-                         search_logs=search_logs, on_tool_result=on_tool_result)
+        tools = ToolTurn(self.tool_registry, on_tool_result=self.on_tool_result)
 
-        options = {
-            "tools": [{**tool, "input_schema": schema} for tool, schema in (FILE_TOOLS if search_logs else FILE_TOOLS[:1])],
-            "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
-        }
+        options = {}
+        if self.tool_specs:
+            options.update(tools=self.tool_specs, tool_choice={"type": "auto", "disable_parallel_tool_use": True})
         has_text_block = False
         try:
             while True:

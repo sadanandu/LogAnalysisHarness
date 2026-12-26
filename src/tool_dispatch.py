@@ -1,4 +1,4 @@
-"""Define file tools and apply the harness's per-turn execution budget."""
+"""Validate and dispatch file tools within the per-turn execution budget."""
 
 import json
 from collections.abc import Callable
@@ -6,55 +6,13 @@ from typing import Optional
 
 from file_sandbox import FileWorkerError
 from phoenix_tracer import mark_failed, set_span_value, trace_span
+from tool_registry import READ_TOOL, SEARCH_TOOL, ToolRegistry
 from tools import (
-    MAX_OFFSET, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, SEARCH_MAX_RESPONSE_BYTES, ReadResult, SearchResult,
-    path_parts, search_pattern, validate_offset,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, SEARCH_MAX_RESPONSE_BYTES, path_parts, search_pattern, validate_offset,
 )
 
 
 MAX_TOOL_CALLS = 10
-READ_TOOL = {
-    "name": "read",
-    "description": (
-        "Read up to 30 KiB from a file in the approved log directory. "
-        "Use next_offset to read the next page. A null next_offset means end of file."
-    ),
-}
-READ_INPUT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "path": {"type": "string", "description": "File path relative to the approved log directory."},
-        "offset": {
-            "type": "integer", "minimum": 0, "maximum": MAX_OFFSET,
-            "description": (
-                "Exact zero-based byte offset. To follow up on a search hit, copy its offset unchanged. "
-                "To start at an earlier line, use an earlier search hit."
-            ),
-        },
-    },
-    "required": ["path"],
-    "additionalProperties": False,
-}
-SEARCH_TOOL = {
-    "name": "search_logs",
-    "description": (
-        "Find log lines matching a case-sensitive Python regular expression. Search a file or recurse over a directory. "
-        "Use '.' to discover evidence anywhere in the approved log directory. Each hit has a path, line number, "
-        "byte offset for read, and an excerpt. If complete is false, narrow the path or pattern to continue."
-    ),
-}
-SEARCH_INPUT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "query": {"type": "string", "description": "Nonempty, single-line Python regular expression."},
-        "path": {"type": "string", "description": "Root-relative file or directory path, or '.' for the root."},
-    },
-    "required": ["query", "path"],
-    "additionalProperties": False,
-}
-FILE_TOOLS = ((READ_TOOL, READ_INPUT_SCHEMA), (SEARCH_TOOL, SEARCH_INPUT_SCHEMA))
-ReadFile = Callable[[str, int], ReadResult]
-SearchLogs = Callable[[str, str], SearchResult]
 ObserveToolResult = Callable[[str, object, str, bool], None]
 
 
@@ -69,11 +27,10 @@ class ToolTurn:
     """Count and execute tool calls for one answer, independent of the provider."""
 
     def __init__(
-        self, read_file: Optional[ReadFile] = None, *, search_logs: Optional[SearchLogs] = None,
+        self, registry: ToolRegistry, *,
         on_tool_result: Optional[ObserveToolResult] = None,
     ):
-        self.read_file = read_file
-        self.search_logs = search_logs
+        self.registry = registry
         self.on_tool_result = on_tool_result
         self.calls = 0
 
@@ -109,9 +66,7 @@ class ToolTurn:
                     path_parts(path, allow_directory=True)
                     search_pattern(query)
                     set_span_value(span, "input", {"query": query, "path": path})
-                    if self.search_logs is None:
-                        raise FileWorkerError("The SRT file worker is unavailable for this session.")
-                    result = self.search_logs(query, path)
+                    result = self.registry.invoke(name, query, path)
                     limit = SEARCH_MAX_RESPONSE_BYTES
                 else:
                     if not isinstance(arguments, dict) or arguments.keys() - {"path", "offset"}:
@@ -120,9 +75,7 @@ class ToolTurn:
                     path_parts(path)
                     validate_offset(offset)
                     set_span_value(span, "input", {"path": path, "offset": offset})
-                    if self.read_file is None:
-                        raise FileWorkerError("The SRT file worker is unavailable for this session.")
-                    result = self.read_file(path, offset)
+                    result = self.registry.invoke(name, path, offset)
                     limit = MAX_RESPONSE_BYTES
 
                 output = json.dumps(result, separators=(",", ":"))

@@ -36,10 +36,10 @@ class LogsRootCLITests(unittest.TestCase):
         messages = []
         stderr = StringIO()
 
-        def stream(request, **tools):
+        def stream(request):
             messages.append(request)
             if reply is not None:
-                yield from reply(request, **tools)
+                yield from reply(request, factory.call_args.kwargs["tools"])
             else:
                 yield "Done."
                 yield agent.TokenUsage(2, 3, 5)
@@ -152,11 +152,11 @@ class LogsRootCLITests(unittest.TestCase):
         (self.logs / "run.log").write_text("original event", encoding="utf-8")
         responses = []
 
-        def reply(request, *, read_file, search_logs):
+        def reply(request, tools):
             self.logs.rename(self.launch / "old bundle")
             self.logs.mkdir()
             (self.logs / "run.log").write_text("replacement event", encoding="utf-8")
-            turn = ToolTurn(read_file=read_file, search_logs=search_logs)
+            turn = ToolTurn(tools)
             responses.append(turn.run("search_logs", {"path": ".", "query": "event"}))
             responses.append(turn.run("read", {"path": "run.log"}))
             yield "I could not search the bundle."
@@ -173,7 +173,7 @@ class LogsRootCLITests(unittest.TestCase):
             self.assertNotIn("replacement event", output)
 
     def test_root_moved_after_first_question_does_not_switch_scope(self):
-        def stop_after_moving(request, **tools):
+        def stop_after_moving(request, tools):
             self.logs.rename(self.launch / "moved bundle")
             yield "First reply."
             yield agent.TokenUsage(2, 3, 5)
