@@ -21,7 +21,12 @@ def _mount_read_only(directory: Path) -> None:
     if libc.mount(target, target, b"none", MS_BIND, None) != 0:
         raise OSError(ctypes.get_errno(), "could not bind test log directory")
     if libc.mount(target, target, b"none", MS_BIND | MS_REMOUNT | MS_RDONLY, None) != 0:
-        raise OSError(ctypes.get_errno(), "could not remount test log directory read-only")
+        error = OSError(ctypes.get_errno(), "could not remount test log directory read-only")
+        try:
+            _unmount(directory)
+        except OSError as cleanup_error:
+            raise cleanup_error from error
+        raise error
 
 
 def _unmount(directory: Path) -> None:
@@ -48,7 +53,12 @@ def _patch_live_log_source(suite) -> None:
     @contextmanager
     def live_read_only(path, *, selected_file, device, inode):
         directory = path if selected_file is None else path.parent
-        _mount_read_only(directory)
+        try:
+            _mount_read_only(directory)
+        except PermissionError as error:
+            raise unittest.SkipTest(
+                "live log source test requires Linux bind-mount permissions"
+            ) from error
         try:
             with original(path, selected_file=selected_file, device=device, inode=inode) as root:
                 yield root
