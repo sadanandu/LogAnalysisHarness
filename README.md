@@ -14,6 +14,9 @@ From the repository root, use Python 3.10 or later to install the SDKs.
 python3 -m pip install -r requirements.txt
 ```
 
+<img width="2400" height="1600" alt="image" src="https://github.com/user-attachments/assets/18532ab0-a28d-47d6-bb65-a224f5614864" />
+
+
 ### Analyze a log file or directory
 
 File tools use Anthropic Sandbox Runtime (SRT) 0.0.84 on macOS and Linux x86-64.
